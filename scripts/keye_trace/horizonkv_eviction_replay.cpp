@@ -11,7 +11,7 @@
 #include <vector>
 
 struct Step {
-    std::vector<int32_t> predicted, prefetch, demand, writes, used_current;
+    std::vector<int32_t> predicted, prefetch, demand, writes, used_current, invalidated;
 };
 
 struct Row {
@@ -48,7 +48,9 @@ class Replay {
     std::set<Key> order;
     int capacity, now = 0, stamp = 0;
     const Policy policy;
-    const bool lfu, predicted, issued_only, frequent_pair, touch_prefetch, pure_prediction;
+    const bool lfu, predicted, issued_only, frequent_pair, touch_prefetch, pure_prediction, guarded;
+    const bool hit_first, ranked_issued;
+    const int evaluation_start;
     const std::vector<float>& prior;
     std::vector<double> decay;
     Counts stats;
@@ -60,6 +62,7 @@ class Replay {
 
     Key rank(int id) const {
         const auto& r = rows[id];
+        if (now < evaluation_start) return {r.last_use, r.arrival, id};
         if (pure_prediction) return {r.prediction, r.arrival, id};
         if (policy.name == "turn" || policy.name == "role") return {prior.at(id), r.arrival, id};
         const int last = touch_prefetch ? std::max(r.last_use, r.last_prefetch) : r.last_use;
@@ -72,6 +75,12 @@ class Replay {
             value += policy.hint_bonus * r.prediction;
         }
         if (policy.prior_bonus != 0) value += policy.prior_bonus * prior.at(id);
+        // A bounded window of recent, repeated genuine use takes precedence.
+        // A speculative transfer alone never enters this protected group.
+        if (guarded && r.previous_use >= 0 && now - r.last_step <= 2 && frequency(r) >= 1.5) {
+            const double high_band = 1e9;
+            value += high_band;
+        }
         return {value, last < 0 ? r.arrival : last, id};
     }
 
@@ -125,15 +134,19 @@ class Replay {
     }
 
     void begin_step(const Step& step, const Step* previous) {
-        if (!predicted && !lfu) return;
-        if (predicted && previous) {
+        if (now < evaluation_start) return;
+        if (!predicted && !lfu && !guarded && now != evaluation_start) return;
+        if (predicted && previous && now > evaluation_start) {
             for (int id : (issued_only ? previous->prefetch : previous->predicted)) rows[id].prediction = 0;
         }
         if (predicted) {
             const auto& hints = issued_only ? step.prefetch : step.predicted;
-            const double n = hints.size();
+            const double n = ranked_issued ? step.predicted.size() : hints.size();
             for (size_t i = 0; i < hints.size(); ++i) {
-                rows[hints[i]].prediction = issued_only ? 1 : 1 - 0.5 * i / n;
+                if (ranked_issued && (i >= step.predicted.size() || hints[i] != step.predicted[i])) {
+                    throw std::logic_error("ranked issued protection requires the original candidate prefix");
+                }
+                rows[hints[i]].prediction = issued_only && !ranked_issued ? 1 : 1 - 0.5 * i / n;
             }
         }
         std::vector<int> ids;
@@ -158,13 +171,18 @@ class Replay {
     }
 
 public:
-    Replay(int count, int budget, int steps, Policy p, const std::vector<float>& values)
+    Replay(int count, int budget, int steps, Policy p, const std::vector<float>& values,
+           int measurement_start = 0)
         : rows(count), capacity(budget), policy(std::move(p)),
           lfu(policy.name.rfind("lfu", 0) == 0),
           predicted(policy.name.find("pred") != std::string::npos || policy.name.find("issued") != std::string::npos),
           issued_only(policy.name.find("issued") != std::string::npos),
           frequent_pair(policy.name == "lru2"), touch_prefetch(policy.name == "lru-touch"),
-          pure_prediction(policy.name == "pred"), prior(values), decay(steps, 1) {
+          pure_prediction(policy.name == "pred"),
+          guarded(policy.name.find("guard") != std::string::npos),
+          hit_first(policy.name == "lru-hit"),
+          ranked_issued(policy.name.find("rankissued") != std::string::npos),
+          evaluation_start(measurement_start), prior(values), decay(steps, 1) {
         if (lfu) {
             for (int i = 1; i < steps; ++i) decay[i] = std::exp2(-i / policy.half_life);
         }
@@ -174,6 +192,15 @@ public:
         for (int i_step = 0; i_step < limit; ++i_step) {
             const auto& step = steps[i_step];
             begin_step(step, now > 0 ? &steps[now - 1] : nullptr);
+            for (int id : step.invalidated) {
+                auto& row = rows[id];
+                erase(id);
+                // The v2 protocol has a demand-only warmup. Expiring a
+                // suffix stops its lifetime before the measured window.
+                if (row.pending) throw std::logic_error("cannot expire an outstanding prefetch");
+                row = Row{};
+            }
+            if (i_step == evaluation_start) stats = Counts{};
             std::vector<bool> before;
             before.reserve(step.demand.size());
             for (int id : step.demand) before.push_back(rows[id].resident);
@@ -181,6 +208,8 @@ public:
 
             // The entire demand batch sees one snapshot after issued prefetch.
             // Shared transient staging serves misses; persistent admission follows.
+            std::vector<int> batch_hits, batch_misses;
+            const bool promote_hits = hit_first && now >= evaluation_start;
             for (size_t i = 0; i < step.demand.size(); ++i) {
                 const int id = step.demand[i];
                 const bool after = rows[id].resident;
@@ -188,12 +217,24 @@ public:
                 if (!after) transfer(id, false);
                 if (before[i] && !after) ++stats.displaced_demand;
                 if (!before[i] && after) ++stats.rescued_demand;
+                if (promote_hits) (after ? batch_hits : batch_misses).push_back(id);
                 if (rows[id].pending) {
                     ++stats.prefetched_consumed;
                     rows[id].pending = false;
                 }
             }
-            for (int id : step.demand) consume(id);
+            if (promote_hits) {
+                for (int id : batch_hits) consume(id);
+                for (int id : batch_misses) consume(id);
+                for (int id : batch_hits) {
+                    if (!rows[id].resident) continue;
+                    erase(id);
+                    rows[id].last_use = stamp++;
+                    order.insert(rank(id));
+                }
+            } else {
+                for (int id : step.demand) consume(id);
+            }
             for (int id : step.writes) insert(id, false);
             for (int id : step.used_current) consume(id);
             ++now;
@@ -245,7 +286,14 @@ int main() {
         std::ios::sync_with_stdio(false);
         int count = read_number(std::cin);
         int num_steps = read_number(std::cin);
+        const bool versioned = num_steps < 0;
+        if (num_steps == INT32_MIN) throw std::runtime_error("invalid step count");
+        if (versioned) num_steps = -num_steps;
         if (count <= 0 || num_steps <= 0) throw std::runtime_error("empty input");
+        const int evaluation_start = versioned ? read_number(std::cin) : 0;
+        if (evaluation_start < 0 || evaluation_start >= num_steps) {
+            throw std::runtime_error("invalid measurement start");
+        }
         const auto turn = read_prior(std::cin, count);
         const auto role = read_prior(std::cin, count);
         std::vector<Step> steps(num_steps);
@@ -255,17 +303,21 @@ int main() {
             step.demand = read_ids(std::cin, count);
             step.writes = read_ids(std::cin, count);
             step.used_current = read_ids(std::cin, count);
+            if (versioned) step.invalidated = read_ids(std::cin, count);
+            if (&step - steps.data() < evaluation_start && !step.prefetch.empty()) {
+                throw std::runtime_error("prefetch is disabled in the common warmup");
+            }
         }
         int capacity, limit;
         Policy policy;
         while (std::cin >> capacity >> policy.name >> policy.half_life >> policy.hint_bonus >> policy.prior_bonus >> limit) {
             if (limit == 0) limit = num_steps;
-            if (capacity < 0 || policy.half_life <= 0 || limit < 1 || limit > num_steps) {
+            if (capacity < 0 || policy.half_life <= 0 || limit <= evaluation_start || limit > num_steps) {
                 throw std::runtime_error("invalid policy parameters");
             }
             const auto start = std::chrono::steady_clock::now();
             const auto& prior = policy.name.find("role") != std::string::npos ? role : turn;
-            auto c = Replay(count, capacity, num_steps, policy, prior).run(steps, limit);
+            auto c = Replay(count, capacity, num_steps, policy, prior, evaluation_start).run(steps, limit);
             const auto elapsed = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - start).count();
             std::cout << c.requests << ' ' << c.demand_loads << ' ' << c.prefetch_loads << ' '
