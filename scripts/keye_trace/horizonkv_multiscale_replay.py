@@ -279,7 +279,11 @@ def protocol_check(executable):
     reused = call(executable, frame(4, warm + [replacement], 1),
                   [(2, ("lfu-pred", 16, 2, 0))])[0]
     assert (reused["requests"], reused["demand_loads"], reused["prefetched_consumed"]) == (1, 0, 1)
-    # TTL priors must have no effect on the pre-boundary warm state.
+    trace = [(EMPTY, EMPTY, d, EMPTY, EMPTY, EMPTY)
+             for d in ([0, 1], [0, 2], [3], [0])]
+    plain, prioritized = call(executable, frame(4, trace), [(2, p) for p in BASE[:2]])
+    assert plain["demand_loads"] == 5 and prioritized["demand_loads"] == 4
+    # Turn priors must have no effect on the pre-boundary warm state.
     def prefix_stats(last):
         x = call(executable, frame(2, warm + steps + [last], 1, ([0, 1], [0, 0])),
                  commands, limit=2)
