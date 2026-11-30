@@ -191,16 +191,20 @@ public:
     Counts run(const std::vector<Step>& steps, int limit) {
         for (int i_step = 0; i_step < limit; ++i_step) {
             const auto& step = steps[i_step];
-            begin_step(step, now > 0 ? &steps[now - 1] : nullptr);
             for (int id : step.invalidated) {
                 auto& row = rows[id];
-                erase(id);
                 // The v2 protocol has a demand-only warmup. Expiring a
                 // suffix stops its lifetime before the measured window.
-                if (row.pending) throw std::logic_error("cannot expire an outstanding prefetch");
+                if (now != evaluation_start || !evaluation_start || row.pending) {
+                    throw std::logic_error("invalidation requires the end of a demand-only warmup");
+                }
+                if (row.resident && order.erase({row.last_use, row.arrival, id}) != 1) {
+                    throw std::logic_error("expired resident lacks a warmup key");
+                }
                 row = Row{};
             }
             if (i_step == evaluation_start) stats = Counts{};
+            begin_step(step, now > 0 ? &steps[now - 1] : nullptr);
             std::vector<bool> before;
             before.reserve(step.demand.size());
             for (int id : step.demand) before.push_back(rows[id].resident);

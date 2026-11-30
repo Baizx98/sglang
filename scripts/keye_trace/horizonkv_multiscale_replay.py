@@ -105,7 +105,8 @@ def config_rows(executable, columns, payload, batch, p, boundary=0, turns=False,
         policies += PREDICTION + (ISSUED if p else ())
         if turns:
             policies += TURN
-    configurations = [(batch * capacity, policy) for capacity in CAPACITIES for policy in policies]
+    capacities = (4096,) if actual else CAPACITIES
+    configurations = [(batch * capacity, policy) for capacity in capacities for policy in policies]
     # Additional short view of the same transition, never used for tuning.
     views = [("all", 0)]
     if turns:
@@ -231,6 +232,38 @@ def agent_jobs(executable, source):
         yield executable, dataset, session, split, length, rows
 
 
+def run_recorded(job):
+    executable, folder, length = job
+    evidence = json.loads((folder / "evidence.json").read_text())
+    prefetch = Path(evidence["paths"]["prefetch"])
+    summary = json.loads((folder / "comparison.json").read_text())
+    assert summary["exact_demand_equal"] and summary["output_ids_equal"]
+    batch = 4 if length else 1
+    outcomes = []
+    for layer in LAYERS:
+        by_request = defaultdict(list)
+        with (prefetch / f"layer{layer:02d}.jsonl").open() as f:
+            for line in f:
+                e = json.loads(line)
+                assert e["active_batch"] == batch
+                by_request[e["rid"]].append((
+                    e["step"], e["context"], [p for p, *_ in e["prefetch"]],
+                    sorted(p for p, _, _ in e["demand"])))
+        for recorded in by_request.values():
+            recorded.sort()
+            assert len(recorded) == summary["steps"]
+            assert [e[0] for e in recorded] == list(range(len(recorded)))
+        for rid, events in by_request.items():
+            # Online batches used independent persistent partitions.
+            steps = [(EMPTY, e[2], e[3], EMPTY, EMPTY, EMPTY) for e in events]
+            values = dict(dataset="RULER recorded" if length else "SWE-bench recorded",
+                          unit=rid, split="sensitivity", length=length, batch=batch,
+                          layer=layer, turn=-1, steps=len(steps), topm_hits=0, topm_demand=0)
+            outcomes.extend(config_rows(executable, values, frame(events[-1][1], steps),
+                                        1, -1, actual=True))
+    return outcomes
+
+
 def protocol_check(executable):
     verify_protocol(executable)
     warm = [(EMPTY, EMPTY, [0, 1], EMPTY, EMPTY, EMPTY)]
@@ -242,6 +275,10 @@ def protocol_check(executable):
     for stat in result:
         assert (stat["requests"], stat["demand_loads"], stat["repeated_h2d"]) == (4, 1, 0)
     assert call(executable, p, commands, limit=2)[0]["requests"] == 2
+    replacement = ([1, 2, 3], [1, 2, 3], [1], EMPTY, EMPTY, [1])
+    reused = call(executable, frame(4, warm + [replacement], 1),
+                  [(2, ("lfu-pred", 16, 2, 0))])[0]
+    assert (reused["requests"], reused["demand_loads"], reused["prefetched_consumed"]) == (1, 0, 1)
     # TTL priors must have no effect on the pre-boundary warm state.
     def prefix_stats(last):
         x = call(executable, frame(2, warm + steps + [last], 1, ([0, 1], [0, 0])),
@@ -256,7 +293,7 @@ def main():
     parser.add_argument("--agent", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--workers", type=int, default=18)
-    parser.add_argument("--mode", choices=("agent", "ruler", "both"), default="both")
+    parser.add_argument("--mode", choices=("agent", "ruler", "both", "recorded"), default="both")
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
     root = args.out.resolve()
@@ -271,11 +308,15 @@ def main():
         jobs.extend((run_agent, x[2], x) for x in agent_jobs(executable, args.agent))
     if args.mode in ("ruler", "both"):
         jobs.extend((run_ruler, x[4], x) for x in ruler_jobs(executable, args.ruler))
+    if args.mode == "recorded":
+        for name, length in (("32768-b4-c4096", 32768), ("131072-b4-c4096", 131072),
+                             ("agent-bridge-b1-c4096", 0)):
+            jobs.append((run_recorded, name, (executable, args.agent / "ab" / name, length)))
     if args.smoke:
         jobs = [next(x for x in jobs if x[0] == run_agent),
                 next(x for x in jobs if x[0] == run_ruler)]
     save(root / "manifest.json", dict(seed=SEED, layers=LAYERS, capacities=CAPACITIES, widths=ISSUE_WIDTHS,
-         jobs=[(fn.__name__, name, job[3] if fn == run_agent else job[1]) for fn, name, job in jobs],
+         jobs=[(fn.__name__, name, str(job[3] if fn == run_agent else job[1])) for fn, name, job in jobs],
          columns=dict(bytes_per_row=2048, turn_warm_steps=WARM, turn_measured_steps=TURN_STEPS),
          code={p.name: digest(p) for p in (Path(__file__), cpp)},
          commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
