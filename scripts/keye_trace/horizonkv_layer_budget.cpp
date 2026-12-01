@@ -1,0 +1,278 @@
+// Fixed-input, layer-local HBM replacement. Time-scaled LFU keeps untouched
+// entries in order. Only changed hint/streak/guard entries need reindexing.
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <set>
+#include <tuple>
+#include <vector>
+
+namespace {
+
+enum Policy { LRU, HIT_LRU, LFU4, LFU16, GUARD, STEP, SPACE };
+enum Count { DEMAND, MISS, H2D_PREFETCH, REPEAT, RELOAD, EARLY_HIT, DISPLACED,
+             EVICTIONS, PREFETCH_USED, UNUSED_EVICTED, UNUSED_END, RANK_UPDATES,
+             DENSE_BYTES, SHORTCUT, WIDTH };
+using Counts = std::array<int64_t, WIDTH>;
+using Key = std::tuple<int, double, int, int>;
+
+struct Slices {
+    const int32_t* values;
+    const int32_t* offsets;
+    const int32_t* begin(int t) const { return values + offsets[t]; }
+    const int32_t* end(int t) const { return values + offsets[t + 1]; }
+    int size(int t) const { return offsets[t + 1] - offsets[t]; }
+};
+
+struct Row {
+    double heat = 0;
+    double hint = 0;
+    Key key{};
+    int link_prev = -1, link_next = -1, last_step = -1, stamp = -1;
+    int streak = 0, step_hint = 0, mark = -1;
+    bool resident = false, pending = false, transferred = false, evicted = false, repeated = false;
+};
+
+class Cache {
+    std::vector<Row> rows;
+    std::set<Key> order;
+    std::vector<double> scale;
+    std::vector<int> affected;
+    const int capacity;
+    const Policy policy;
+    int size = 0, clock = 0, t = 0, head = -1, tail = -1;
+    Counts counts{};
+
+    bool recency() const { return policy == LRU || policy == HIT_LRU; }
+    bool streak() const { return policy == STEP || policy == SPACE; }
+
+    Key rank(int id) const {
+        const auto& row = rows[id];
+        bool protected_use = policy == GUARD && row.repeated && t - row.last_step <= 2
+                             && row.heat >= 1.5 * scale[t];
+        return {protected_use, row.heat + (row.hint + 0.125 * row.step_hint) * scale[t],
+                row.stamp, id};
+    }
+
+    void erase(int id) {
+        auto& row = rows[id];
+        if (!recency()) {
+            order.erase(row.key);
+        } else {
+            if (row.link_prev < 0) head = row.link_next;
+            else rows[row.link_prev].link_next = row.link_next;
+            if (row.link_next < 0) tail = row.link_prev;
+            else rows[row.link_next].link_prev = row.link_prev;
+        }
+        --size;
+        row.resident = false;
+    }
+
+    void append(int id) {
+        auto& row = rows[id];
+        if (!recency()) {
+            row.key = rank(id);
+            order.insert(row.key);
+        } else {
+            row.link_prev = tail;
+            row.link_next = -1;
+            if (tail < 0) head = id;
+            else rows[tail].link_next = id;
+            tail = id;
+        }
+        ++counts[RANK_UPDATES];
+        ++size;
+        row.resident = true;
+    }
+
+    void evict() {
+        int id = recency() ? head : std::get<3>(*order.begin());
+        auto& row = rows[id];
+        ++counts[EVICTIONS];
+        counts[UNUSED_EVICTED] += row.pending;
+        row.pending = false;
+        row.evicted = true;
+        erase(id);
+    }
+
+    void transfer(int id, bool prefetch) {
+        auto& row = rows[id];
+        ++counts[prefetch ? H2D_PREFETCH : MISS];
+        counts[REPEAT] += row.transferred;
+        counts[RELOAD] += row.evicted;
+        row.transferred = true;
+    }
+
+    void admit(int id, bool prefetch) {
+        if (size == capacity) evict();
+        auto& row = rows[id];
+        row.pending = prefetch;
+        row.stamp = clock++;
+        append(id);
+    }
+
+    void consume(int id) {
+        auto& row = rows[id];
+        const bool resident = row.resident;
+        if (resident) erase(id);
+        if (!recency()) {
+            row.repeated = row.last_step >= 0;
+            row.streak = row.last_step == t - 1 && row.repeated ? row.streak + 1 : 1;
+            row.last_step = t;
+            row.heat += scale[t];
+        }
+        if (!resident) admit(id, false);
+        else {
+            row.stamp = clock++;
+            append(id);
+        }
+    }
+
+    void dirty(int id) {
+        if (rows[id].mark == t) return;
+        rows[id].mark = t;
+        affected.push_back(id);
+    }
+
+    void update_hints(const Slices& demands, const Slices& ranked, const Slices& spatial,
+                      const int32_t* votes, int sources) {
+        if (policy != GUARD && !streak()) return;
+        affected.clear();
+        const int lookback = policy == GUARD ? 3 : 2;
+        for (int s = std::max(0, t - lookback); s < t; ++s)
+            for (auto it = demands.begin(s); it != demands.end(s); ++it) dirty(*it);
+
+        if (policy == GUARD || policy == SPACE) {
+            const auto& active = policy == GUARD ? ranked : spatial;
+            if (t > 0)
+                for (auto it = active.begin(t - 1); it != active.end(t - 1); ++it) {
+                    rows[*it].hint = 0;
+                    dirty(*it);
+                }
+            for (auto it = active.begin(t); it != active.end(t); ++it) {
+                rows[*it].hint = policy == GUARD
+                    ? 2.0 - static_cast<double>(it - active.begin(t)) / active.size(t)
+                    : 0.5 * votes[it - spatial.values] / sources;
+                dirty(*it);
+            }
+        }
+
+        for (int id : affected) {
+            auto& row = rows[id];
+            if (streak()) row.step_hint = row.last_step == t - 1 ? std::min(row.streak, 4) : 0;
+            if (!row.resident) continue;
+            const Key new_rank = rank(id);
+            if (new_rank == row.key) continue;
+            order.erase(row.key);
+            order.insert(new_rank);
+            row.key = new_rank;
+            ++counts[RANK_UPDATES];
+        }
+    }
+
+public:
+    Cache(int universe, int steps, int cap, Policy mode)
+        : rows(universe), scale(steps), capacity(cap), policy(mode) {
+        const double half_life = mode == LFU4 ? 4.0 : 16.0;
+        for (int i = 0; i < steps; ++i) scale[i] = std::exp2(i / half_life);
+        counts[DENSE_BYTES] = rows.size() * sizeof(Row);
+    }
+
+    Counts run(int steps, int issue, const Slices& demands, const Slices& ranked,
+               const Slices& spatial, const int32_t* votes, int sources) {
+        std::vector<uint8_t> before;
+        std::vector<int> hits, misses;
+        for (; t < steps; ++t) {
+            update_hints(demands, ranked, spatial, votes, sources);
+            before.clear();
+            hits.clear();
+            misses.clear();
+            // Snapshot instrumentation observes demand only to score outcomes.
+            // Prefetch priority does not read that snapshot.
+            for (auto it = demands.begin(t); it != demands.end(t); ++it) {
+                before.push_back(rows[*it].resident);
+                counts[EARLY_HIT] += rows[*it].resident;
+            }
+            auto last = ranked.begin(t) + std::min(issue, ranked.size(t));
+            for (auto it = ranked.begin(t); it != last; ++it) {
+                if (rows[*it].resident) continue;
+                transfer(*it, true);
+                admit(*it, true);
+            }
+            for (auto it = demands.begin(t); it != demands.end(t); ++it) {
+                auto& row = rows[*it];
+                ++counts[DEMAND];
+                if (!row.resident) transfer(*it, false);
+                if (before[it - demands.begin(t)] && !row.resident) ++counts[DISPLACED];
+                if (row.pending) {
+                    ++counts[PREFETCH_USED];
+                    row.pending = false;
+                }
+                if (policy == HIT_LRU) (row.resident ? hits : misses).push_back(*it);
+            }
+            if (policy == HIT_LRU) {
+                for (int id : hits) consume(id);
+                for (int id : misses) consume(id);
+                for (int id : hits) if (rows[id].resident) {
+                    erase(id);
+                    append(id);
+                }
+            } else {
+                for (auto it = demands.begin(t); it != demands.end(t); ++it) consume(*it);
+            }
+        }
+        for (const auto& row : rows) counts[UNUSED_END] += row.pending;
+        return counts;
+    }
+};
+
+std::pair<int, Counts> no_pressure(int universe, int steps, int issue,
+                                    Slices demands, Slices ranked) {
+    // 0: absent, 1: pending, 2: has already been consumed.
+    std::vector<uint8_t> seen(universe);
+    int unique = 0;
+    Counts c{};
+    c[SHORTCUT] = 1;
+    c[DENSE_BYTES] = static_cast<int64_t>(universe) * sizeof(Row);
+    for (int t = 0; t < steps; ++t) {
+        for (auto it = demands.begin(t); it != demands.end(t); ++it) c[EARLY_HIT] += seen[*it] != 0;
+        for (auto it = ranked.begin(t); it != ranked.begin(t) + std::min(issue, ranked.size(t)); ++it) {
+            if (seen[*it]) continue;
+            seen[*it] = 1;
+            ++unique;
+            ++c[H2D_PREFETCH];
+            ++c[UNUSED_END];
+        }
+        for (auto it = demands.begin(t); it != demands.end(t); ++it) {
+            ++c[DEMAND];
+            if (seen[*it] == 1) { ++c[PREFETCH_USED]; --c[UNUSED_END]; }
+            if (!seen[*it]) { ++c[MISS]; ++unique; }
+            seen[*it] = 2;
+        }
+    }
+    return {unique, c};
+}
+
+}  // namespace
+
+extern "C" int layer_budget_replay(int32_t universe, int32_t steps, int32_t sources,
+    const int32_t* demand, const int32_t* d_offset, const int32_t* ranked,
+    const int32_t* r_offset, const int32_t* spatial, const int32_t* s_offset, const int32_t* votes,
+    const int32_t* capacity, int32_t n_capacity, int32_t issue, int64_t* results) {
+    if (universe <= 0 || steps <= 0 || issue < 0 || (sources == 0 && s_offset[steps])) return 1;
+    const Slices d{demand, d_offset}, p{ranked, r_offset}, s{spatial, s_offset};
+    const auto [unique, no_evictions] = no_pressure(universe, steps, issue, d, p);
+    for (int i = 0; i < n_capacity; ++i) {
+        if (capacity[i] <= 0) return 2;
+        for (int j = LRU; j <= SPACE; ++j) {
+            const auto mode = static_cast<Policy>(j);
+            Counts counts = capacity[i] >= unique ? no_evictions
+                : Cache(universe, steps, capacity[i], mode).run(steps, issue, d, p, s, votes, sources);
+            if (counts[H2D_PREFETCH] != counts[PREFETCH_USED] + counts[UNUSED_EVICTED] + counts[UNUSED_END]) return 3;
+            std::copy(counts.begin(), counts.end(), results);
+            results += WIDTH;
+        }
+    }
+    return 0;
+}
