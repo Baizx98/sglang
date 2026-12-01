@@ -14,7 +14,8 @@ from horizonkv_belady import compile_belady, pack, run
 from horizonkv_eviction_replay import interleave
 from horizonkv_layer_budget import COUNTERS, SEED, flattened, jobs, load_native
 
-MODES = ("guard", "guard-batch", "guard-deferred", "lfu4", "lfu4-batch", "lfu4-deferred")
+MODES = ("guard", "guard-batch", "guard-deferred", "guard-union",
+         "lfu4", "lfu4-batch", "lfu4-deferred", "lfu4-union")
 CAPACITIES = (2048, 4096, 8192)
 ISSUES = (0, 512, 2048)
 LAYERS = (0, 1, 12, 24, 47)
@@ -116,7 +117,7 @@ def replay(task):
             assert traffic(staged) <= traffic(optional) <= traffic(mandatory)
             for mode, counts in online.items():
                 assert traffic(staged) <= traffic(counts)
-                if not mode.endswith("deferred"):
+                if not mode.endswith(("-deferred", "-union")):
                     assert traffic(optional) <= traffic(counts)
                 assert counts["requests"] == true_demands
             for mode, counts in (online | {"mandatory-phase-oracle": mandatory,

@@ -11,7 +11,7 @@
 namespace {
 
 enum Policy { LRU, HIT_LRU, LFU4, LFU16, GUARD, STEP, SPACE };
-enum Admission { EAGER, BATCH, DEFER };
+enum Admission { EAGER, BATCH, DEFER, UNION };
 enum Count { DEMAND, MISS, H2D_PREFETCH, REPEAT, RELOAD, EARLY_HIT, DISPLACED,
              EVICTIONS, PREFETCH_USED, UNUSED_EVICTED, UNUSED_END, RANK_UPDATES,
              DENSE_BYTES, SHORTCUT, WIDTH };
@@ -188,6 +188,7 @@ public:
                Admission admission = EAGER, int64_t* step_miss = nullptr) {
         std::vector<uint8_t> before;
         std::vector<int> hits, misses;
+        const bool stage_prefetch = admission == DEFER || admission == UNION;
         for (; t < steps; ++t) {
             update_hints(demands, ranked, spatial, votes, sources);
             before.clear();
@@ -203,13 +204,13 @@ public:
             for (auto it = ranked.begin(t); it != last; ++it) {
                 if (rows[*it].resident) continue;
                 transfer(*it, true);
-                if (admission == DEFER) rows[*it].pending = true;
+                if (stage_prefetch) rows[*it].pending = true;
                 else admit(*it, true);
             }
             const auto misses_before = counts[MISS];
             for (auto it = demands.begin(t); it != demands.end(t); ++it) {
                 auto& row = rows[*it];
-                const bool available = row.resident || (admission == DEFER && row.pending);
+                const bool available = row.resident || (stage_prefetch && row.pending);
                 ++counts[DEMAND];
                 if (!available) transfer(*it, false);
                 if (before[it - demands.begin(t)] && !available) ++counts[DISPLACED];
@@ -232,8 +233,18 @@ public:
                 // for the complete batch before determining post-step residency.
                 for (auto it = demands.begin(t); it != demands.end(t); ++it)
                     consume(*it, admission != EAGER);
-                while (size > capacity) evict();
             }
+            if (admission == UNION) {
+                // Compare unused staging rows and incumbents only after all
+                // exact demand has been served. Admit by the same rank.
+                for (auto it = ranked.begin(t); it != last; ++it) {
+                    auto& row = rows[*it];
+                    if (!row.pending || row.resident) continue;
+                    row.arrival = clock++;
+                    append(*it);
+                }
+            }
+            while (size > capacity) evict();
             if (admission == DEFER) {
                 for (auto it = ranked.begin(t); it != last; ++it) {
                     if (!rows[*it].pending) continue;
@@ -305,11 +316,12 @@ extern "C" int layer_batch_admission(int32_t universe, int32_t steps,
     if (universe <= 0 || steps <= 0 || capacity <= 0 || issue < 0) return 1;
     const Slices d{demand, d_offset}, p{ranked, r_offset};
     for (const Policy mode : {GUARD, LFU4}) {
-        for (const Admission admission : {EAGER, BATCH, DEFER}) {
+        for (const Admission admission : {EAGER, BATCH, DEFER, UNION}) {
             const auto c = Cache(universe, steps, capacity, mode, issue).run(
                 steps, issue, d, p, {}, nullptr, 0, admission, step_miss);
             if (c[H2D_PREFETCH] != c[PREFETCH_USED] + c[UNUSED_EVICTED] + c[UNUSED_END]) return 2;
             if (admission == DEFER && (c[DISPLACED] || c[UNUSED_END])) return 3;
+            if (admission == UNION && c[DISPLACED]) return 3;
             std::copy(c.begin(), c.end(), results);
             results += WIDTH;
             step_miss += steps;
