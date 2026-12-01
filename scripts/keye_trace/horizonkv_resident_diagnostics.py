@@ -22,6 +22,7 @@ LAYERS = (0, 1, 12, 24, 47)
 HORIZONS = (1, 4, 8, 16)
 POLICIES = ("lru", "lru-hit", "lfu4", "lfu16", "lfu64", "guard", "guard-pred",
             "step", "layer", "joint", "prev", "joint-topm")
+ALL_POLICIES = POLICIES + ("guard-pred-layer",)
 COUNTERS = ("demand", "demand_loads", "prefetch_loads", "evictions", "repeated_h2d",
             "reload_after_eviction", "prefetch_consumed", "prefetch_unused_evicted",
             "prefetch_unused_at_end", "skipped_pinned_admissions",
@@ -122,7 +123,7 @@ def prepare(records, per_member, layer):
 
 
 def run_process(executable, payload, configurations):
-    commands = "".join(f"{cap} {width} {POLICIES.index(policy)} {int(diagnose)}\n"
+    commands = "".join(f"{cap} {width} {ALL_POLICIES.index(policy)} {int(diagnose)}\n"
                        for cap, width, policy, diagnose in configurations)
     result = subprocess.run((executable,), input=payload + commands.encode(),
                             capture_output=True, check=False)
@@ -185,19 +186,19 @@ def csv_writer(path, columns):
     return handle, writer
 
 
-def configs(batch, predictor, layers_only, layers, cap, widths):
-    policies = POLICIES if not layers_only else ("lfu16",)
+def configs(batch, layer, cap, widths, chosen):
+    policies = chosen or (POLICIES if layer in LAYERS else ("lfu16",))
     for p in widths:
-        if p and not predictor:
+        if p and not layer:
             continue
         for policy in policies:
-            if (not predictor and policy in ("guard-pred", "joint-topm")) or (
-                    not layers and policy in ("layer", "joint", "prev")):
+            if layer == 0 and policy in ("guard-pred", "joint-topm", "guard-pred-layer",
+                                        "layer", "joint", "prev"):
                 continue
             yield (cap * batch, p, policy, policy == "lfu16")
 
 
-def run_job(job, executable, out, layers, cap, widths):
+def run_job(job, executable, out, layers, cap, widths, policies):
     dataset, split, length, batch, unit, rows = job
     ruler = dataset == "RULER"
     calls = [(rows, -1)] if ruler else [([row], row["turn"]) for row in rows]
@@ -216,7 +217,7 @@ def run_job(job, executable, out, layers, cap, widths):
                             turn=turn, layer=layer, layer_j=j_same, prev_j=j_prev,
                             steps=records[0]["steps"])
                 prepared = prepare(records, per_member, layer)
-                configurations = configs(batch, bool(layer), layer not in LAYERS, layer, cap, widths)
+                configurations = configs(batch, layer, cap, widths, policies)
                 for name, data in parse(run_process(executable, prepared, configurations), base).items():
                     writers[name][1].writerows(data)
     finally:
@@ -323,6 +324,8 @@ def main():
     cli.add_argument("--prefetch", type=int, nargs="+", default=(0, 512, 2048))
     cli.add_argument("--workers", type=int, default=12)
     cli.add_argument("--agent-turns", type=int, default=0)
+    cli.add_argument("--policies", nargs="+", choices=ALL_POLICIES)
+    cli.add_argument("--split", choices=("calibration", "test"))
     cli.add_argument("--smoke", action="store_true")
     args = cli.parse_args()
     if not args.ruler and not args.agent:
@@ -339,6 +342,8 @@ def main():
     jobs = list(wave_jobs(args.ruler, args.lengths, args.batches)) if args.ruler else []
     if args.agent:
         jobs.extend(agent_jobs(args.agent, args.bfcl_formal, args.agent_turns))
+    if args.split:
+        jobs = [job for job in jobs if job[1] == args.split]
     if args.smoke:
         jobs = jobs[:1]
     if not jobs:
@@ -358,13 +363,15 @@ def main():
                     hashes={str(p): digest(p) for p in (*sources, cpp, Path(__file__))},
                     jobs=[dict(dataset=d, split=s, length=l, batch=b, unit=u,
                                rids=[r["rid"] for r in rows]) for d, s, l, b, u, rows in jobs])
+    if args.policies:
+        manifest["policies"] = args.policies
     old_manifest = out / "manifest.json"
     if old_manifest.exists() and json.loads(old_manifest.read_text()) != json.loads(json.dumps(manifest)):
         raise RuntimeError(f"existing jobs in different protocol directory: {out}")
     save(old_manifest, manifest)
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
         active = [pool.submit(run_job, job, str(executable), out, args.layers,
-                              args.capacity, args.prefetch) for job in jobs
+                              args.capacity, args.prefetch, args.policies) for job in jobs
                   if not all((out / f"{job[4]}.{k}.csv.gz").is_file() for k in FORMAT)]
         for i, future in enumerate(as_completed(active), 1):
             print(f"{i}/{len(active)} {future.result()}", flush=True)

@@ -30,11 +30,11 @@ struct Input {
 
 enum class Policy {
     lru, lru_hit, lfu4, lfu16, lfu64, guard, guard_pred,
-    step, layer, joint, previous, joint_pred
+    step, layer, joint, previous, joint_pred, guard_pred_layer
 };
-constexpr std::array<const char*, 12> names{
+constexpr std::array<const char*, 13> names{
     "lru", "lru-hit", "lfu4", "lfu16", "lfu64", "guard", "guard-pred",
-    "step", "layer", "joint", "prev", "joint-topm"
+    "step", "layer", "joint", "prev", "joint-topm", "guard-pred-layer"
 };
 constexpr std::array<Policy, 6> matched{
     Policy::lfu16, Policy::step, Policy::layer, Policy::joint, Policy::previous, Policy::joint_pred
@@ -125,15 +125,16 @@ class Replay {
     double score(const Row& row, Policy mode) const {
         if (mode == Policy::lru || mode == Policy::lru_hit) return row.last_stamp;
         double score = heat(row, decay);
-        if (mode == Policy::guard || mode == Policy::guard_pred) {
+        if (mode == Policy::guard || mode == Policy::guard_pred || mode == Policy::guard_pred_layer) {
             if (row.last >= 0 && now - row.last <= 2 && score >= 1.5) score += 1e9;
-            if (mode == Policy::guard_pred) score += 2 * row.hint;
+            if (mode != Policy::guard) score += 2 * row.hint;
         }
         if (mode == Policy::step || mode == Policy::joint || mode == Policy::previous ||
             mode == Policy::joint_pred) {
             score += step_bonus(row);
         }
-        if (mode == Policy::layer || mode == Policy::joint || mode == Policy::joint_pred) {
+        if (mode == Policy::layer || mode == Policy::joint || mode == Policy::joint_pred ||
+            mode == Policy::guard_pred_layer) {
             if (input.layer_count) score += 0.5 * row.layer_hits / input.layer_count;
         }
         if (mode == Policy::previous && input.previous_count) {
