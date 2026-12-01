@@ -14,15 +14,25 @@ from horizonkv_rank_reuse import LAYERS
 from horizonkv_victim_exchange import compile_tools, native_tape, ranked_pool
 
 
-def replay(demand, ranks, capacity, info):
+def retain_hint(resident, ids, hint, rank, capacity):
+    pool = np.union1d(resident, ids)
+    order = np.lexsort((rank[pool], hint[pool]))
+    return pool[order[-capacity:]]
+
+
+def replay(demand, ranks, hint, capacity, info):
     base = oracle = np.empty(0, dtype=np.int32)
+    known = delayed = base
     base_miss = rolling_miss = sum_marginal = sum_exchange = 0
+    current_hint_miss = delayed_hint_miss = 0
     opportunity = {k: 0 for k in ("old_only", "old_and_used", "fetched")}
     waste = dict.fromkeys(opportunity, 0)
     all_operable_steps = peak = 0
     for t, ids in enumerate(demand):
         base_miss += len(ids) - np.count_nonzero(np.isin(ids, base, assume_unique=True))
         rolling_miss += len(ids) - np.count_nonzero(np.isin(ids, oracle, assume_unique=True))
+        current_hint_miss += len(ids) - np.count_nonzero(np.isin(ids, known, assume_unique=True))
+        delayed_hint_miss += len(ids) - np.count_nonzero(np.isin(ids, delayed, assume_unique=True))
         if t == len(demand) - 1:
             break
         original = base
@@ -49,9 +59,12 @@ def replay(demand, ranks, capacity, info):
         near = np.isin(pool, future, assume_unique=True)
         choice = np.lexsort((rank[pool], near))
         oracle = pool[choice[-capacity:]]
+        known = retain_hint(known, ids, hint[t], rank, capacity)
+        delayed = retain_hint(delayed, ids, hint[t + 1], rank, capacity)
     return info | dict(
         requests=sum(map(len, demand)), guard_misses=base_miss,
         rolling_next_misses=rolling_miss, single_marginal_h1_sum=sum_marginal,
+        strong_current_hint_misses=current_hint_miss, delayed_next_hint_misses=delayed_hint_miss,
         all_exchange_h1_sum=sum_exchange, bulk_opportunity_steps=all_operable_steps,
         largest_batch=peak,
         **{f"reusable_rejected_{k}": v for k, v in opportunity.items()},
@@ -62,11 +75,15 @@ def worker(task):
     unit, split, length, batch, records, layer = task
     universe, raw_d, pred, _ = input_for(records, layer)
     observed = np.unique(np.concatenate(raw_d)).astype(np.int32)
+    hint = np.zeros((len(raw_d), len(observed)), dtype=np.int32)
+    for t, ids in enumerate(pred):
+        present = np.isin(ids, observed, assume_unique=True)
+        hint[t, np.searchsorted(observed, ids[present])] = np.arange(len(ids), 0, -1)[present]
     rows = []
     for c in CAPACITIES:
         capacity = c * batch
         d, ranks, _, _, _, guard = native_tape(universe, raw_d, pred, observed, capacity)
-        row = replay(d, ranks, capacity, dict(
+        row = replay(d, ranks, hint, capacity, dict(
             unit=unit, split=split, length=length, batch=batch, layer=layer,
             capacity_per_request=c, bytes_per_row=2048))
         assert row["guard_misses"] == guard
@@ -94,8 +111,9 @@ def main():
         code_sha256=digest(Path(__file__)), cases=len(tasks),
         input_sha256={s: digest(source / s) for s in ("requests.jsonl", "events/manifest.jsonl")},
         commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-        contract="Oracle reads the next native Top-k. Both policies keep exactly the same capacity; "
-                 "each candidate row must be carried from the previous cache or demanded this step."))
+        contract="Oracle reads the next native Top-k; delayed hint reads only the next recorded "
+                 "cross-layer Top-M ordering. Both use future information at the ordinary "
+                 "commitment boundary. All candidates are previous residents or current demand."))
     print(out, flush=True)
 
 
