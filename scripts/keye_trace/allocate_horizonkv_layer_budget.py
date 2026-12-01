@@ -16,6 +16,7 @@ STRATA = ("dataset", "length", "batch", "issue")
 KEY_FIELDS = (*STRATA, "split", "layer", "capacity_per_request", "policy")
 HISTORY = ("lru", "lru-hit", "lfu4", "lfu16")
 UNIFORM = (2048, 4096, 8192)
+ONLINE_ARMS = ("A", "B", "C", "D", "step-uniform", "guard-uniform", "guard-allocated")
 SEED = 20261201
 BOOTSTRAPS = 2000
 
@@ -108,6 +109,8 @@ def generate(index):
             family = tuple(min(HISTORY, key=lambda p: transfers(row("calibration", l, uniform, p)))
                            for l in range(nr))
             frozen = allocate(curves("calibration", family), budget)
+            guard = ("guard",) * nr
+            frozen_guard = allocate(curves("calibration", guard), budget)
             same = (uniform,) * nr
             for split in ("calibration", "test"):
                 policy_oracle = ("oracle",) * nr
@@ -115,7 +118,8 @@ def generate(index):
                     "A": (same, family), "B": (same, ("spacetime",) * nr),
                     "C": (frozen, family), "D": (frozen, ("spacetime",) * nr),
                     "step-uniform": (same, ("step",) * nr),
-                    "guard-uniform": (same, ("guard",) * nr),
+                    "guard-uniform": (same, guard),
+                    "guard-allocated": (frozen_guard, guard),
                     "history-allocation-ceiling": (allocate(curves(split, family), budget), family),
                     "oracle-allocation": (allocate(curves(split, policy_oracle), budget), policy_oracle),
                 }
@@ -140,7 +144,7 @@ def generate(index):
 def compare_units(path, layers):
     wanted = defaultdict(list)
     for row in layers:
-        if row["split"] == "test" and row["arm"] in ("A", "B", "C", "D", "step-uniform", "guard-uniform"):
+        if row["split"] == "test" and row["arm"] in ONLINE_ARMS:
             key = tuple(row[f] for f in KEY_FIELDS)
             wanted[key].append((row["budget_rows_per_request"], row["arm"]))
     cells = defaultdict(lambda: defaultdict(lambda: [0, 0, 0, 0]))
@@ -157,7 +161,8 @@ def compare_units(path, layers):
     rng = np.random.default_rng(SEED)
     results = []
     comparisons = (("B", "A"), ("C", "A"), ("D", "C"), ("D", "B"), ("D", "A"),
-                   ("B", "step-uniform"), ("step-uniform", "A"), ("guard-uniform", "A"))
+                   ("B", "step-uniform"), ("step-uniform", "A"), ("guard-uniform", "A"),
+                   ("guard-allocated", "guard-uniform"), ("D", "guard-allocated"))
     for key, values in sorted(cells.items()):
         units = sorted({unit for unit, arm in values})
         assert len(units) == (13 if key[2] == 1 else 3)
