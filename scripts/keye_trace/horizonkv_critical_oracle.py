@@ -70,14 +70,36 @@ def solve(problem, capacity, objective):
     return int(traffic - chosen.sum()), int(blocking - critical @ chosen)
 
 
+def previous_coverage(demand, ranked, issue):
+    """Match adjacent reuse on same last-use age and prior binary streak."""
+    counts = np.zeros((2, 2, 3), dtype=np.int64)
+    for step in range(2, len(demand)):
+        prev = demand[step - 1]
+        covered = np.isin(prev, ranked[step - 1][:issue], assume_unique=True)
+        reused = np.isin(prev, demand[step], assume_unique=True)
+        blocking = reused & ~np.isin(prev, ranked[step][:issue], assume_unique=True)
+        streak = np.isin(prev, demand[step - 2], assume_unique=True)
+        for i, j in itertools.product((0, 1), repeat=2):
+            mask = (covered == i) & (streak == j)
+            counts[i, j] += [mask.sum(), (mask & reused).sum(), (mask & blocking).sum()]
+    return counts
+
+
 def replay(task):
     unit, split, length, batch, records, layer = task
     universe, demand, ranked = input_arrays(records, layer)
-    rows = []
+    rows, diagnostic = [], []
     for issue in ISSUES:
         effective_issue = issue * batch
         problem = interval_histogram(universe, demand, ranked, effective_issue)
         fused = make_oracle(demand, ranked, effective_issue, union=True)
+        history = previous_coverage(demand, ranked, effective_issue)
+        for i, j in itertools.product((0, 1), repeat=2):
+            n, reused, blocking = map(int, history[i, j])
+            assert 0 <= blocking <= reused <= n
+            diagnostic.append(dict(unit=unit, length=length, batch=batch, layer=layer, issue=issue,
+                                   preceding_prefetch_member=i, preceding_two_step_streak=j,
+                                   eligible=n, reused=reused, demand_only=blocking))
         for cap in CAPACITIES:
             actual_capacity = cap * batch
             opt = replay_oracle(OPTIONAL, *fused, actual_capacity)
@@ -93,7 +115,7 @@ def replay(task):
                                  h2d_rows=traffic, critical_h2d_rows=demand_only,
                                  prefetch_h2d_rows=traffic-demand_only, bytes_per_row=2048,
                                  unique_interval_groups=problem[0].shape[1]))
-    return rows
+    return rows, diagnostic
 
 
 def main():
@@ -110,15 +132,20 @@ def main():
              for name, split, length, batch, records, start, _ in jobs(source, (4,), False)
              if start == 0 and split == "test"]
     tasks = [(*unit, layer) for unit, layer in itertools.product(units, LAYERS)]
+    rows, diagnostic = [], []
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
-        rows = list(itertools.chain.from_iterable(pool.map(replay, tasks, chunksize=1)))
+        for results, coverage in pool.map(replay, tasks, chunksize=1):
+            rows.extend(results)
+            diagnostic.extend(coverage)
     export(out / "oracle-by-unit.csv", rows)
+    export(out / "coverage-by-unit.csv", diagnostic)
     save(out / "manifest.json", dict(
         source=str(source), code_sha256=digest(Path(__file__)),
         requests_sha256=digest(source / "requests.jsonl"),
         events_sha256=digest(source / "events/manifest.jsonl"),
         commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-        rows=len(rows), units=len(units), seed=SEED, layers=LAYERS, capacities=CAPACITIES, issues=ISSUES,
+        rows=len(rows), coverage_rows=len(diagnostic), units=len(units),
+        seed=SEED, layers=LAYERS, capacities=CAPACITIES, issues=ISSUES,
         metric="Demand-only transfers assume all issued prefetches are complete before native Top-k",
         contract="Any fetched row may enter persistent HBM at step end under equal-size row capacity"))
 
