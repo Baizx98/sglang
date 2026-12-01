@@ -16,10 +16,10 @@ SEED = 20261201
 DRAWS = 4000
 
 
-def collect(analysis, prior):
+def collect(analysis, prior, include_layer_zero):
     current = {}
     for row in csv.DictReader(analysis.open()):
-        if row["layer"] == "0":
+        if row["layer"] == "0" and not include_layer_zero:
             continue
         values = tuple(int(row[k]) for k in COUNTS)
         key = tuple(int(row[k]) for k in CONDITION)
@@ -29,16 +29,18 @@ def collect(analysis, prior):
 
     original = {}
     scores = defaultdict(int)
+    strata = {(key, layer) for key, layer, _, _, _ in current}
     for row in csv.DictReader(prior.open()):
         key = tuple(int(row[k]) for k in CONDITION)
         layer = int(row["layer"])
         unit, mode, split = row["unit"], row["policy"], row["split"]
-        if mode not in ELIGIBLE or (key, layer, unit, "guard", split) not in current:
+        if mode not in ELIGIBLE or (key, layer) not in strata:
             continue
         values = tuple(int(row[k]) for k in COUNTS)
-        if mode in ("guard", "lfu4"):
-            assert current[key, layer, unit, mode, split] == values
-        original[key, layer, unit, mode, split] = values
+        slot = key, layer, unit, mode, split
+        if mode in ("guard", "lfu4") and slot in current:
+            assert current[slot] == values
+        original[slot] = values
         if split == "calibration":
             scores[key, layer, mode] += sum(values[:2])
 
@@ -105,9 +107,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("analysis", type=Path)
     parser.add_argument("--prior", type=Path, required=True)
+    parser.add_argument("--include-layer-zero", action="store_true")
     args = parser.parse_args()
     latest = args.analysis / "by-unit.csv"
-    data, chosen = collect(latest, args.prior)
+    data, chosen = collect(latest, args.prior, args.include_layer_zero)
     export(args.analysis / "paired.csv", compare(aggregate(data)))
     export(args.analysis / "eager-selection.csv", [
         dict(zip(CONDITION, key, strict=True)) | dict(layer=layer, policy=policy)

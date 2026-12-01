@@ -135,6 +135,12 @@ def main():
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--workers", type=int, default=24)
+    parser.add_argument("--layers", type=int, nargs="+", choices=range(48), default=LAYERS)
+    parser.add_argument("--length", type=int, nargs="+", choices=(32768, 131072),
+                        default=(32768, 131072))
+    parser.add_argument("--batch", type=int, nargs="+", choices=(1, 4), default=(1, 4))
+    parser.add_argument("--split", nargs="+", choices=("calibration", "test"),
+                        default=("calibration", "test"))
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
     source, out = args.source.resolve(), args.out.resolve()
@@ -143,9 +149,9 @@ def main():
     ONLINE = compile_online(out)
     OPTIONAL, MANDATORY = compile_belady(out), compile_belady(out, mandatory=True)
     units = [(name, split, length, batch, records)
-             for name, split, length, batch, records, start, _ in jobs(source, (1, 4), False)
-             if start == 0]
-    layers = LAYERS
+             for name, split, length, batch, records, start, _ in jobs(source, args.batch, False)
+             if start == 0 and length in args.length and split in args.split]
+    layers = sorted(set(args.layers))
     if args.smoke:
         units = units[:1]
         layers = layers[:2]
@@ -170,7 +176,8 @@ def main():
         scripts={p.name: digest(p) for p in files},
         commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         measured_rows=len(rows), unit_count=len(units), seed=SEED, layers=layers,
-        capacities=CAPACITIES, prefetch_widths=ISSUES,
+        capacities=CAPACITIES, prefetch_widths=ISSUES, lengths=args.length,
+        batches=args.batch, splits=args.split,
         invariant="Equal persistent capacity and common transient allowance of K + P rows per request"))
 
 
