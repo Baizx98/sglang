@@ -12,6 +12,7 @@ namespace {
 
 enum Policy { LRU, HIT_LRU, LFU4, LFU16, GUARD, STEP, SPACE };
 enum Admission { EAGER, BATCH, DEFER, UNION };
+enum Priority { STANDARD, ADJACENT, UNCOVERED };
 enum Count { DEMAND, MISS, H2D_PREFETCH, REPEAT, RELOAD, EARLY_HIT, DISPLACED,
              EVICTIONS, PREFETCH_USED, UNUSED_EVICTED, UNUSED_END, RANK_UPDATES,
              DENSE_BYTES, SHORTCUT, WIDTH };
@@ -32,6 +33,7 @@ struct Row {
     Key key{};
     int link_prev = -1, link_next = -1, last_step = -1, last_use = -1, arrival = -1;
     int streak = 0, step_hint = 0, mark = -1;
+    int issued_step = -1;
     bool resident = false, pending = false, transferred = false, evicted = false, repeated = false;
 };
 
@@ -42,6 +44,7 @@ class Cache {
     std::vector<int> affected;
     const int capacity;
     const Policy policy;
+    const Priority priority;
     const bool use_list;
     int size = 0, clock = 0, t = 0, head = -1, tail = -1;
     Counts counts{};
@@ -56,7 +59,13 @@ class Cache {
         if (recency()) return {0, row.last_use, rank_time, id};
         bool protected_use = policy == GUARD && row.repeated && t - row.last_step <= 2
                              && row.heat >= 1.5 * scale[t];
-        return {protected_use, row.heat + (row.hint + 0.125 * row.step_hint) * scale[t],
+        // The extra priority is chosen only at the commit point after exact
+        // demand. The matched control protects the same adjacent recurrence
+        // regardless of whether it was already in the fixed issued prefix.
+        const bool adjacent = row.last_step == t && row.streak >= 2;
+        const bool urgent = adjacent && (priority == ADJACENT ||
+                                        (priority == UNCOVERED && row.issued_step != t));
+        return {2 * protected_use + urgent, row.heat + (row.hint + 0.125 * row.step_hint) * scale[t],
                 rank_time, id};
     }
 
@@ -175,8 +184,8 @@ class Cache {
     }
 
 public:
-    Cache(int universe, int steps, int cap, Policy mode, int issue)
-        : rows(universe), scale(steps), capacity(cap), policy(mode),
+    Cache(int universe, int steps, int cap, Policy mode, int issue, Priority p = STANDARD)
+        : rows(universe), scale(steps), capacity(cap), policy(mode), priority(p),
           use_list((mode == LRU || mode == HIT_LRU) && !issue) {
         const double half_life = mode == LFU4 ? 4.0 : 16.0;
         for (int i = 0; i < steps; ++i) scale[i] = std::exp2(i / half_life);
@@ -202,6 +211,7 @@ public:
             }
             auto last = ranked.begin(t) + std::min(issue, ranked.size(t));
             for (auto it = ranked.begin(t); it != last; ++it) {
+                if (priority == UNCOVERED) rows[*it].issued_step = t;
                 if (rows[*it].resident) continue;
                 transfer(*it, true);
                 if (stage_prefetch) rows[*it].pending = true;
@@ -326,6 +336,15 @@ extern "C" int layer_batch_admission(int32_t universe, int32_t steps,
             results += WIDTH;
             step_miss += steps;
         }
+    }
+    for (const Priority priority : {ADJACENT, UNCOVERED}) {
+        const auto c = Cache(universe, steps, capacity, GUARD, issue, priority).run(
+            steps, issue, d, p, {}, nullptr, 0, UNION, step_miss);
+        if (c[DISPLACED] ||
+            c[H2D_PREFETCH] != c[PREFETCH_USED] + c[UNUSED_EVICTED] + c[UNUSED_END]) return 4;
+        std::copy(c.begin(), c.end(), results);
+        results += WIDTH;
+        step_miss += steps;
     }
     return 0;
 }

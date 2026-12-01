@@ -15,7 +15,8 @@ from horizonkv_eviction_replay import interleave
 from horizonkv_layer_budget import COUNTERS, SEED, flattened, jobs, load_native
 
 MODES = ("guard", "guard-batch", "guard-deferred", "guard-union",
-         "lfu4", "lfu4-batch", "lfu4-deferred", "lfu4-union")
+         "lfu4", "lfu4-batch", "lfu4-deferred", "lfu4-union",
+         "guard-adjacent-union", "guard-critical-union")
 CAPACITIES = (2048, 4096, 8192)
 ISSUES = (0, 512, 2048)
 LAYERS = (0, 1, 12, 24, 47)
@@ -105,6 +106,8 @@ def replay(task):
         for cap in CAPACITIES:
             physical = cap * batch
             online = replay_online(universe, exact, ranked, physical, issue * batch)
+            if not issue or not ranked[0].size:
+                assert online["guard-adjacent-union"] == online["guard-critical-union"]
             # A phase-boundary oracle with forced admission answers a different
             # question from the staged union lower bound.
             mandatory = replay_oracle(MANDATORY, *arguments, physical)

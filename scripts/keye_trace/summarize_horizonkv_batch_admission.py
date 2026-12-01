@@ -81,7 +81,12 @@ def compare(aggregated):
         units = sorted({unit for unit, _ in data})
         assert len(units) == (13 if key[1] == 1 else 3)
         sample = rng.integers(0, len(units), (DRAWS, len(units)))
-        for arm, baseline in comparisons:
+        selected = comparisons
+        if (units[0], "guard-critical-union") in data:
+            selected += (("guard-critical-union", "guard-union"),
+                         ("guard-critical-union", "guard-adjacent-union"),
+                         ("guard-critical-union", "calibrated-eager"))
+        for arm, baseline in selected:
             assert all((unit, mode) in data for unit in units for mode in (arm, baseline))
             a = np.stack([data[unit, arm] for unit in units])
             b = np.stack([data[unit, baseline] for unit in units])
