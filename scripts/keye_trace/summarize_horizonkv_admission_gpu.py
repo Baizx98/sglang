@@ -102,14 +102,28 @@ def compare(cases):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--fixed-p0", type=Path)
     args = parser.parse_args()
     timings, timeline = (args.directory / f"gpu-{f}.csv" for f in ("timings", "timeline"))
     cases = register_times(timings, timeline)
     export(args.directory / "gpu-cases.csv", list(cases.values()))
     export(args.directory / "gpu-paired.csv", compare(cases))
-    save(args.directory / "summary-manifest.json", dict(timing_sha=digest(timings),
+    metadata = dict(timing_sha=digest(timings),
         timeline_sha=digest(timeline), code_sha=digest(Path(__file__)), bootstrap=BOOTSTRAP,
-        seed=SEED, unit="paired wave; both layer measurements of a wave are resampled together"))
+        seed=SEED, unit="paired wave; both layer measurements of a wave are resampled together")
+    if args.fixed_p0:
+        fixed_timings, fixed_timeline = (args.fixed_p0 / f"gpu-{f}.csv"
+                                        for f in ("timings", "timeline"))
+        fixed = register_times(fixed_timings, fixed_timeline)
+        high = {k: v for k, v in cases.items() if k[-2] == "2048"}
+        assert all(k[-2] == "0" and v["resident_per_request"] == int(k[4])
+                   and (*k[:-2], "2048", "guard-union") in high for k, v in fixed.items())
+        matched = [r for r in compare(high | fixed) if r["prior_issue"] == "0"]
+        export(args.directory / "gpu-fixed-p0-cases.csv", list(fixed.values()))
+        export(args.directory / "gpu-fixed-p0-paired.csv", matched)
+        metadata.update(fixed_p0_timing_sha=digest(fixed_timings),
+                        fixed_p0_timeline_sha=digest(fixed_timeline))
+    save(args.directory / "summary-manifest.json", metadata)
 
 
 if __name__ == "__main__":

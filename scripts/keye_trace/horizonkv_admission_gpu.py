@@ -313,6 +313,8 @@ def main():
     parser.add_argument("--repeats", type=int, default=7)
     parser.add_argument("--probe-repeats", type=int, default=3)
     parser.add_argument("--steps", type=int, default=64)
+    parser.add_argument("--keep-resident", action="store_true",
+                        help="Do not lend unused speculative scratch to the resident cache")
     args = parser.parse_args()
     assert os.environ.get("CUDA_VISIBLE_DEVICES") == GPU, "Select the isolated healthy A6000 by UUID"
     assert torch.cuda.device_count() == 1 and "A6000" in torch.cuda.get_device_name()
@@ -373,7 +375,7 @@ def main():
                             time_rows.extend(existing["timeline"])
                             continue
                         # Lend unused scratch to the lower-P cache at equal peak.
-                        resident = cap + max(ISSUES) - issue
+                        resident = cap if args.keep_resident else cap + max(ISSUES) - issue
                         plan, counts = build(fn, n, exact, ranked, bounds, resident * batch,
                                              issue * batch, physical_pool, policy)
                         steps = [as_cuda(s) for s in plan]
