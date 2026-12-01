@@ -239,12 +239,14 @@ def main():
     global RUNNER, ORACLE
     RUNNER, ORACLE = compile_native(root), compile_belady(root)
     tasks = list(jobs(args.source.resolve(), args.batch, args.smoke))
-    code = (Path(__file__), Path(__file__).with_suffix(".cpp"),
-            Path(__file__).with_name("horizonkv_capacity_belady.cpp"))
+    source_files = tuple(Path(__file__).with_name(name) for name in (
+        "horizonkv_layer_budget.py", "horizonkv_layer_budget.cpp", "horizonkv_capacity_belady.cpp",
+        "horizonkv_belady.py", "horizonkv_activation_cache.py", "horizonkv_eviction_replay.py",
+        "analyze_horizonkv_predictive.py"))
     manifest = dict(seed=SEED, source=str(args.source.resolve()),
                     source_sha=digest(args.source / "events/manifest.jsonl"),
                     requests_sha=digest(args.source / "requests.jsonl"),
-                    code={x.name: digest(x) for x in code},
+                    code={x.name: digest(x) for x in source_files},
                     jobs=[dict(unit=n, start=lo, stop=hi, rids=[r["rid"] for r in rr])
                           for n, _, _, _, rr, lo, hi in tasks],
                     mode="smoke" if args.smoke else "full",
@@ -253,7 +255,11 @@ def main():
     manifest_path = root / "manifest.json"
     if manifest_path.exists():
         prior = json.loads(manifest_path.read_text())
-        assert prior == json.loads(json.dumps(manifest)), "Use new output directory on input drift"
+        # The source hashes identify the executable inputs. An independent Git
+        # commit (for example, a plotting script) need not invalidate completed work.
+        findings = json.loads(json.dumps(manifest))
+        findings["code_commit"] = prior["code_commit"]
+        assert prior == findings, "Use a new output directory on input drift"
     else:
         save(manifest_path, manifest)
     rows = []

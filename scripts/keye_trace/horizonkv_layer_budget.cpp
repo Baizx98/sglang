@@ -29,7 +29,7 @@ struct Row {
     double heat = 0;
     double hint = 0;
     Key key{};
-    int link_prev = -1, link_next = -1, last_step = -1, stamp = -1;
+    int link_prev = -1, link_next = -1, last_step = -1, last_use = -1, arrival = -1;
     int streak = 0, step_hint = 0, mark = -1;
     bool resident = false, pending = false, transferred = false, evicted = false, repeated = false;
 };
@@ -41,6 +41,7 @@ class Cache {
     std::vector<int> affected;
     const int capacity;
     const Policy policy;
+    const bool use_list;
     int size = 0, clock = 0, t = 0, head = -1, tail = -1;
     Counts counts{};
 
@@ -49,15 +50,18 @@ class Cache {
 
     Key rank(int id) const {
         const auto& row = rows[id];
+        // Speculative admission never changes time of last true consumption.
+        const int rank_time = row.last_use < 0 ? row.arrival : row.last_use;
+        if (recency()) return {0, row.last_use, rank_time, id};
         bool protected_use = policy == GUARD && row.repeated && t - row.last_step <= 2
                              && row.heat >= 1.5 * scale[t];
         return {protected_use, row.heat + (row.hint + 0.125 * row.step_hint) * scale[t],
-                row.stamp, id};
+                rank_time, id};
     }
 
     void erase(int id) {
         auto& row = rows[id];
-        if (!recency()) {
+        if (!use_list) {
             order.erase(row.key);
         } else {
             if (row.link_prev < 0) head = row.link_next;
@@ -71,7 +75,7 @@ class Cache {
 
     void append(int id) {
         auto& row = rows[id];
-        if (!recency()) {
+        if (!use_list) {
             row.key = rank(id);
             order.insert(row.key);
         } else {
@@ -87,7 +91,7 @@ class Cache {
     }
 
     void evict() {
-        int id = recency() ? head : std::get<3>(*order.begin());
+        int id = use_list ? head : std::get<3>(*order.begin());
         auto& row = rows[id];
         ++counts[EVICTIONS];
         counts[UNUSED_EVICTED] += row.pending;
@@ -108,7 +112,7 @@ class Cache {
         if (size == capacity) evict();
         auto& row = rows[id];
         row.pending = prefetch;
-        row.stamp = clock++;
+        row.arrival = clock++;
         append(id);
     }
 
@@ -122,11 +126,9 @@ class Cache {
             row.last_step = t;
             row.heat += scale[t];
         }
+        row.last_use = clock++;
         if (!resident) admit(id, false);
-        else {
-            row.stamp = clock++;
-            append(id);
-        }
+        else append(id);
     }
 
     void dirty(int id) {
@@ -172,8 +174,9 @@ class Cache {
     }
 
 public:
-    Cache(int universe, int steps, int cap, Policy mode)
-        : rows(universe), scale(steps), capacity(cap), policy(mode) {
+    Cache(int universe, int steps, int cap, Policy mode, int issue)
+        : rows(universe), scale(steps), capacity(cap), policy(mode),
+          use_list((mode == LRU || mode == HIT_LRU) && !issue) {
         const double half_life = mode == LFU4 ? 4.0 : 16.0;
         for (int i = 0; i < steps; ++i) scale[i] = std::exp2(i / half_life);
         counts[DENSE_BYTES] = rows.size() * sizeof(Row);
@@ -216,6 +219,7 @@ public:
                 for (int id : misses) consume(id);
                 for (int id : hits) if (rows[id].resident) {
                     erase(id);
+                    rows[id].last_use = clock++;
                     append(id);
                 }
             } else {
@@ -268,7 +272,7 @@ extern "C" int layer_budget_replay(int32_t universe, int32_t steps, int32_t sour
         for (int j = LRU; j <= SPACE; ++j) {
             const auto mode = static_cast<Policy>(j);
             Counts counts = capacity[i] >= unique ? no_evictions
-                : Cache(universe, steps, capacity[i], mode).run(steps, issue, d, p, s, votes, sources);
+                : Cache(universe, steps, capacity[i], mode, issue).run(steps, issue, d, p, s, votes, sources);
             if (counts[H2D_PREFETCH] != counts[PREFETCH_USED] + counts[UNUSED_EVICTED] + counts[UNUSED_END]) return 3;
             std::copy(counts.begin(), counts.end(), results);
             results += WIDTH;

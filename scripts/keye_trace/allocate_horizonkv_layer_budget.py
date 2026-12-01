@@ -143,7 +143,7 @@ def compare_units(path, layers):
         if row["split"] == "test" and row["arm"] in ("A", "B", "C", "D", "step-uniform", "guard-uniform"):
             key = tuple(row[f] for f in KEY_FIELDS)
             wanted[key].append((row["budget_rows_per_request"], row["arm"]))
-    cells = defaultdict(lambda: defaultdict(lambda: [0, 0, 0]))
+    cells = defaultdict(lambda: defaultdict(lambda: [0, 0, 0, 0]))
     for row in read(path):
         arms = wanted.get(tuple(row[f] for f in KEY_FIELDS))
         if arms:
@@ -153,16 +153,20 @@ def compare_units(path, layers):
                 agg[0] += transfers(row)
                 agg[1] += row["demand_loads"]
                 agg[2] += row["repeated_h2d"]
+                agg[3] += 1
     rng = np.random.default_rng(SEED)
     results = []
     comparisons = (("B", "A"), ("C", "A"), ("D", "C"), ("D", "B"), ("D", "A"),
                    ("B", "step-uniform"), ("step-uniform", "A"), ("guard-uniform", "A"))
     for key, values in sorted(cells.items()):
         units = sorted({unit for unit, arm in values})
+        assert len(units) == (13 if key[2] == 1 else 3)
+        assert all(vals[3] == 48 for vals in values.values())
         resample = rng.integers(0, len(units), size=(BOOTSTRAPS, len(units)))
         for arm, reference in comparisons:
             base = np.array([values[unit, reference] for unit in units])
             candidate = np.array([values[unit, arm] for unit in units])
+            assert np.all((base[:, 3] == 48) & (candidate[:, 3] == 48))
             for i, metric in enumerate(("h2d", "demand", "repeat")):
                 b, a = base[:, i], candidate[:, i]
                 sums = b[resample].sum(axis=1)
