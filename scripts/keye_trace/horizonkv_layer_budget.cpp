@@ -41,6 +41,9 @@ struct Schedule {
     int32_t* fetched;
     int32_t* after_issue;
     int32_t* after_commit;
+    const int32_t* rank_rows = nullptr;
+    int32_t rank_count = 0;
+    int32_t* ordinals = nullptr;
 };
 
 class Cache {
@@ -197,6 +200,14 @@ class Cache {
         }
     }
 
+    void save_ordinals(const Schedule& tape, std::vector<std::pair<Key, int>>& ordered) const {
+        ordered.clear();
+        for (int i = 0; i < tape.rank_count; ++i) ordered.emplace_back(rank(tape.rank_rows[i]), i);
+        std::sort(ordered.begin(), ordered.end());
+        auto* output = tape.ordinals + static_cast<int64_t>(t) * tape.rank_count;
+        for (int i = 0; i < tape.rank_count; ++i) output[ordered[i].second] = i;
+    }
+
 public:
     Cache(int universe, int steps, int cap, Policy mode, int issue, Priority p = STANDARD)
         : rows(universe), scale(steps), capacity(cap), policy(mode), priority(p),
@@ -212,6 +223,8 @@ public:
                const Schedule* schedule = nullptr) {
         std::vector<uint8_t> before;
         std::vector<int> hits, misses;
+        std::vector<std::pair<Key, int>> ordered;
+        if (schedule) ordered.reserve(schedule->rank_count);
         const bool stage_prefetch = admission == DEFER || admission == UNION;
         for (; t < steps; ++t) {
             update_hints(demands, ranked, spatial, votes, sources);
@@ -281,7 +294,10 @@ public:
                 }
             }
             if (step_miss) step_miss[t] = counts[MISS] - misses_before;
-            if (schedule) save_residents(schedule->after_commit + static_cast<int64_t>(t) * capacity);
+            if (schedule) {
+                save_residents(schedule->after_commit + static_cast<int64_t>(t) * capacity);
+                if (schedule->ordinals) save_ordinals(*schedule, ordered);
+            }
         }
         for (const auto& row : rows) counts[UNUSED_END] += row.pending;
         return counts;
@@ -380,5 +396,20 @@ extern "C" int layer_admission_schedule(int32_t universe, int32_t steps,
     const auto c = Cache(universe, steps, capacity, static_cast<Policy>(mode), issue).run(
         steps, issue, d, p, {}, nullptr, 0, delayed ? UNION : EAGER, step_miss, &plan);
     std::copy(c.begin(), c.end(), results);
+    return 0;
+}
+
+extern "C" int layer_exchange_tape(int32_t universe, int32_t steps,
+    const int32_t* demand, const int32_t* d_offset, const int32_t* ranked,
+    const int32_t* r_offset, int32_t capacity, const int32_t* rank_rows,
+    int32_t rank_count, int32_t* after_issue, int32_t* after_commit,
+    int32_t* ordinals, int64_t* step_miss) {
+    if (universe <= 0 || steps <= 0 || capacity <= 0 || rank_count <= 0) return 1;
+    const Slices d{demand, d_offset}, p{ranked, r_offset};
+    const Schedule tape{nullptr, after_issue, after_commit, rank_rows, rank_count, ordinals};
+    // At P=0 and with batch admission, clock and reuse features are functions
+    // of native demand alone. The rank tape is valid under every single swap.
+    Cache(universe, steps, capacity, GUARD, 0).run(
+        steps, 0, d, p, {}, nullptr, 0, UNION, step_miss, &tape);
     return 0;
 }
