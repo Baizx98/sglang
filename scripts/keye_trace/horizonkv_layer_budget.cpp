@@ -37,6 +37,12 @@ struct Row {
     bool resident = false, pending = false, transferred = false, evicted = false, repeated = false;
 };
 
+struct Schedule {
+    int32_t* fetched;
+    int32_t* after_issue;
+    int32_t* after_commit;
+};
+
 class Cache {
     std::vector<Row> rows;
     std::set<Key> order;
@@ -183,6 +189,14 @@ class Cache {
         }
     }
 
+    void save_residents(int32_t* dest) const {
+        if (use_list) {
+            for (int id = head; id >= 0; id = rows[id].link_next) *dest++ = id;
+        } else {
+            for (const auto& key : order) *dest++ = std::get<3>(key);
+        }
+    }
+
 public:
     Cache(int universe, int steps, int cap, Policy mode, int issue, Priority p = STANDARD)
         : rows(universe), scale(steps), capacity(cap), policy(mode), priority(p),
@@ -194,7 +208,8 @@ public:
 
     Counts run(int steps, int issue, const Slices& demands, const Slices& ranked,
                const Slices& spatial, const int32_t* votes, int sources,
-               Admission admission = EAGER, int64_t* step_miss = nullptr) {
+               Admission admission = EAGER, int64_t* step_miss = nullptr,
+               const Schedule* schedule = nullptr) {
         std::vector<uint8_t> before;
         std::vector<int> hits, misses;
         const bool stage_prefetch = admission == DEFER || admission == UNION;
@@ -210,13 +225,16 @@ public:
                 counts[EARLY_HIT] += rows[*it].resident;
             }
             auto last = ranked.begin(t) + std::min(issue, ranked.size(t));
+            int issued = 0;
             for (auto it = ranked.begin(t); it != last; ++it) {
                 if (priority == UNCOVERED) rows[*it].issued_step = t;
                 if (rows[*it].resident) continue;
                 transfer(*it, true);
+                if (schedule) schedule->fetched[static_cast<int64_t>(t) * issue + issued++] = *it;
                 if (stage_prefetch) rows[*it].pending = true;
                 else admit(*it, true);
             }
+            if (schedule) save_residents(schedule->after_issue + static_cast<int64_t>(t) * capacity);
             const auto misses_before = counts[MISS];
             for (auto it = demands.begin(t); it != demands.end(t); ++it) {
                 auto& row = rows[*it];
@@ -263,6 +281,7 @@ public:
                 }
             }
             if (step_miss) step_miss[t] = counts[MISS] - misses_before;
+            if (schedule) save_residents(schedule->after_commit + static_cast<int64_t>(t) * capacity);
         }
         for (const auto& row : rows) counts[UNUSED_END] += row.pending;
         return counts;
@@ -346,5 +365,20 @@ extern "C" int layer_batch_admission(int32_t universe, int32_t steps,
         results += WIDTH;
         step_miss += steps;
     }
+    return 0;
+}
+
+extern "C" int layer_admission_schedule(int32_t universe, int32_t steps,
+    const int32_t* demand, const int32_t* d_offset, const int32_t* ranked,
+    const int32_t* r_offset, int32_t capacity, int32_t issue, int32_t mode,
+    int32_t delayed, int32_t* fetched, int32_t* after_issue, int32_t* after_commit,
+    int64_t* results, int64_t* step_miss) {
+    if (universe <= 0 || steps <= 0 || capacity <= 0 || issue < 0 ||
+        (mode != GUARD && mode != LFU4 && mode != HIT_LRU) || (delayed && mode == HIT_LRU)) return 1;
+    const Slices d{demand, d_offset}, p{ranked, r_offset};
+    const Schedule plan{fetched, after_issue, after_commit};
+    const auto c = Cache(universe, steps, capacity, static_cast<Policy>(mode), issue).run(
+        steps, issue, d, p, {}, nullptr, 0, delayed ? UNION : EAGER, step_miss, &plan);
+    std::copy(c.begin(), c.end(), results);
     return 0;
 }
