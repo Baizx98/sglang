@@ -11,6 +11,7 @@
 namespace {
 
 enum Policy { LRU, HIT_LRU, LFU4, LFU16, GUARD, STEP, SPACE };
+enum Admission { EAGER, BATCH, DEFER };
 enum Count { DEMAND, MISS, H2D_PREFETCH, REPEAT, RELOAD, EARLY_HIT, DISPLACED,
              EVICTIONS, PREFETCH_USED, UNUSED_EVICTED, UNUSED_END, RANK_UPDATES,
              DENSE_BYTES, SHORTCUT, WIDTH };
@@ -116,7 +117,7 @@ class Cache {
         append(id);
     }
 
-    void consume(int id) {
+    void consume(int id, bool batch = false) {
         auto& row = rows[id];
         const bool resident = row.resident;
         if (resident) erase(id);
@@ -127,7 +128,7 @@ class Cache {
             row.heat += scale[t];
         }
         row.last_use = clock++;
-        if (!resident) admit(id, false);
+        if (!resident && !batch) admit(id, false);
         else append(id);
     }
 
@@ -183,7 +184,8 @@ public:
     }
 
     Counts run(int steps, int issue, const Slices& demands, const Slices& ranked,
-               const Slices& spatial, const int32_t* votes, int sources) {
+               const Slices& spatial, const int32_t* votes, int sources,
+               Admission admission = EAGER, int64_t* step_miss = nullptr) {
         std::vector<uint8_t> before;
         std::vector<int> hits, misses;
         for (; t < steps; ++t) {
@@ -201,13 +203,16 @@ public:
             for (auto it = ranked.begin(t); it != last; ++it) {
                 if (rows[*it].resident) continue;
                 transfer(*it, true);
-                admit(*it, true);
+                if (admission == DEFER) rows[*it].pending = true;
+                else admit(*it, true);
             }
+            const auto misses_before = counts[MISS];
             for (auto it = demands.begin(t); it != demands.end(t); ++it) {
                 auto& row = rows[*it];
+                const bool available = row.resident || (admission == DEFER && row.pending);
                 ++counts[DEMAND];
-                if (!row.resident) transfer(*it, false);
-                if (before[it - demands.begin(t)] && !row.resident) ++counts[DISPLACED];
+                if (!available) transfer(*it, false);
+                if (before[it - demands.begin(t)] && !available) ++counts[DISPLACED];
                 if (row.pending) {
                     ++counts[PREFETCH_USED];
                     row.pending = false;
@@ -223,8 +228,20 @@ public:
                     append(id);
                 }
             } else {
-                for (auto it = demands.begin(t); it != demands.end(t); ++it) consume(*it);
+                // All requested rows have been staged. Update genuine consumption
+                // for the complete batch before determining post-step residency.
+                for (auto it = demands.begin(t); it != demands.end(t); ++it)
+                    consume(*it, admission != EAGER);
+                while (size > capacity) evict();
             }
+            if (admission == DEFER) {
+                for (auto it = ranked.begin(t); it != last; ++it) {
+                    if (!rows[*it].pending) continue;
+                    ++counts[UNUSED_EVICTED];  // discard transient speculative data
+                    rows[*it].pending = false;
+                }
+            }
+            if (step_miss) step_miss[t] = counts[MISS] - misses_before;
         }
         for (const auto& row : rows) counts[UNUSED_END] += row.pending;
         return counts;
@@ -276,6 +293,26 @@ extern "C" int layer_budget_replay(int32_t universe, int32_t steps, int32_t sour
             if (counts[H2D_PREFETCH] != counts[PREFETCH_USED] + counts[UNUSED_EVICTED] + counts[UNUSED_END]) return 3;
             std::copy(counts.begin(), counts.end(), results);
             results += WIDTH;
+        }
+    }
+    return 0;
+}
+
+extern "C" int layer_batch_admission(int32_t universe, int32_t steps,
+    const int32_t* demand, const int32_t* d_offset, const int32_t* ranked,
+    const int32_t* r_offset, int32_t capacity, int32_t issue,
+    int64_t* results, int64_t* step_miss) {
+    if (universe <= 0 || steps <= 0 || capacity <= 0 || issue < 0) return 1;
+    const Slices d{demand, d_offset}, p{ranked, r_offset};
+    for (const Policy mode : {GUARD, LFU4}) {
+        for (const Admission admission : {EAGER, BATCH, DEFER}) {
+            const auto c = Cache(universe, steps, capacity, mode, issue).run(
+                steps, issue, d, p, {}, nullptr, 0, admission, step_miss);
+            if (c[H2D_PREFETCH] != c[PREFETCH_USED] + c[UNUSED_EVICTED] + c[UNUSED_END]) return 2;
+            if (admission == DEFER && (c[DISPLACED] || c[UNUSED_END])) return 3;
+            std::copy(c.begin(), c.end(), results);
+            results += WIDTH;
+            step_miss += steps;
         }
     }
     return 0;

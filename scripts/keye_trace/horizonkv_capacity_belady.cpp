@@ -5,10 +5,10 @@
 #include <cstdint>
 #include <vector>
 
-extern "C" int capacity_belady(int32_t capacity, int32_t universe, int64_t events,
+static int replay(int32_t capacity, int32_t universe, int64_t events,
     const int64_t* offsets, const int32_t* slots,
     const int64_t* sorted_offsets, const int32_t* sorted_unique,
-    const int64_t* write_offsets, const int32_t* writes, uint8_t* hits) {
+    const int64_t* write_offsets, const int32_t* writes, uint8_t* hits, bool mandatory) {
     if (capacity < 0 || universe <= 0 || events < 0 || events > INT32_MAX - 1) return 1;
     const int32_t inf = static_cast<int32_t>(events);
     std::vector<int32_t> future(sorted_offsets[events], inf), seen(universe, inf);
@@ -56,6 +56,19 @@ extern "C" int capacity_belady(int32_t capacity, int32_t universe, int64_t event
             if (end[x] >= 0) remove(x);
         }
         while (latest >= 0 && head[latest] < 0) --latest;
+        if (mandatory) {
+            // The complete batch must occupy the cache at the phase barrier.
+            // Make room exclusively among rows outside the current batch.
+            const auto batch_size = sorted_offsets[e + 1] - sorted_offsets[e];
+            if (batch_size > capacity) return 8;
+            while (size + batch_size > capacity) {
+                remove(head[latest]);
+                while (latest >= 0 && head[latest] < 0) --latest;
+            }
+            for (int64_t i = sorted_offsets[e]; i < sorted_offsets[e + 1]; ++i)
+                insert(sorted_unique[i], future[i]);
+            continue;
+        }
         for (int64_t i = sorted_offsets[e]; i < sorted_offsets[e + 1]; ++i) {
             int32_t x = sorted_unique[i], next = future[i];
             if (!capacity || next == inf) continue;
@@ -70,4 +83,20 @@ extern "C" int capacity_belady(int32_t capacity, int32_t universe, int64_t event
         }
     }
     return 0;
+}
+
+extern "C" int capacity_belady(int32_t capacity, int32_t universe, int64_t events,
+    const int64_t* offsets, const int32_t* slots,
+    const int64_t* sorted_offsets, const int32_t* sorted_unique,
+    const int64_t* write_offsets, const int32_t* writes, uint8_t* hits) {
+    return replay(capacity, universe, events, offsets, slots, sorted_offsets, sorted_unique,
+                  write_offsets, writes, hits, false);
+}
+
+extern "C" int capacity_belady_mandatory(int32_t capacity, int32_t universe, int64_t events,
+    const int64_t* offsets, const int32_t* slots,
+    const int64_t* sorted_offsets, const int32_t* sorted_unique,
+    const int64_t* write_offsets, const int32_t* writes, uint8_t* hits) {
+    return replay(capacity, universe, events, offsets, slots, sorted_offsets, sorted_unique,
+                  write_offsets, writes, hits, true);
 }

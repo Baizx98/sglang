@@ -33,9 +33,10 @@ def sha(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def compile_belady(directory):
+def compile_belady(directory, mandatory=False):
     source = Path(__file__).with_name("horizonkv_capacity_belady.cpp")
-    output = Path(directory) / "capacity_belady.so"
+    name = "capacity_belady_mandatory.so" if mandatory else "capacity_belady.so"
+    output = Path(directory) / name
     subprocess.run(
         [
             "g++",
@@ -49,7 +50,8 @@ def compile_belady(directory):
         ],
         check=True,
     )
-    fn = ctypes.CDLL(str(output.resolve())).capacity_belady
+    native = ctypes.CDLL(str(output.resolve()))
+    fn = native.capacity_belady_mandatory if mandatory else native.capacity_belady
     fn.argtypes = [ctypes.c_int32, ctypes.c_int32, ctypes.c_int64] + [
         ctypes.c_void_p
     ] * 7
