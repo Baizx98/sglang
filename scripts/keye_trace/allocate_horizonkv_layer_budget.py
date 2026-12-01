@@ -16,7 +16,8 @@ STRATA = ("dataset", "length", "batch", "issue")
 KEY_FIELDS = (*STRATA, "split", "layer", "capacity_per_request", "policy")
 HISTORY = ("lru", "lru-hit", "lfu4", "lfu16")
 UNIFORM = (2048, 4096, 8192)
-ONLINE_ARMS = ("A", "B", "C", "D", "step-uniform", "guard-uniform", "guard-allocated")
+ONLINE_ARMS = ("A", "B", "C", "D", "step-uniform", "guard-uniform", "guard-allocated",
+               "history-pp2-allocated", "guard-pp2-allocated")
 SEED = 20261201
 BOOTSTRAPS = 2000
 
@@ -72,6 +73,13 @@ def transfers(row):
     return row["demand_loads"] + row["prefetch_loads"]
 
 
+def allocate_fixed_stages(curves, rows_per_layer):
+    # Each half owns its own storage budget, as in the measured PP2 model layout.
+    half = len(curves) // 2
+    return (allocate(curves[:half], half * rows_per_layer) +
+            allocate(curves[half:], (len(curves) - half) * rows_per_layer))
+
+
 def summarize(plan, rows):
     out = {x: plan[x] for x in (*STRATA, "split", "budget_rows_per_request", "arm")}
     for x in TOTALS:
@@ -108,9 +116,13 @@ def generate(index):
             budget = nr * uniform
             family = tuple(min(HISTORY, key=lambda p: transfers(row("calibration", l, uniform, p)))
                            for l in range(nr))
-            frozen = allocate(curves("calibration", family), budget)
+            history_curve = curves("calibration", family)
+            frozen = allocate(history_curve, budget)
             guard = ("guard",) * nr
-            frozen_guard = allocate(curves("calibration", guard), budget)
+            guard_curve = curves("calibration", guard)
+            frozen_guard = allocate(guard_curve, budget)
+            stage_history = allocate_fixed_stages(history_curve, uniform)
+            stage_guard = allocate_fixed_stages(guard_curve, uniform)
             same = (uniform,) * nr
             for split in ("calibration", "test"):
                 policy_oracle = ("oracle",) * nr
@@ -120,6 +132,8 @@ def generate(index):
                     "step-uniform": (same, ("step",) * nr),
                     "guard-uniform": (same, guard),
                     "guard-allocated": (frozen_guard, guard),
+                    "history-pp2-allocated": (stage_history, family),
+                    "guard-pp2-allocated": (stage_guard, guard),
                     "history-allocation-ceiling": (allocate(curves(split, family), budget), family),
                     "oracle-allocation": (allocate(curves(split, policy_oracle), budget), policy_oracle),
                 }
@@ -162,7 +176,8 @@ def compare_units(path, layers):
     results = []
     comparisons = (("B", "A"), ("C", "A"), ("D", "C"), ("D", "B"), ("D", "A"),
                    ("B", "step-uniform"), ("step-uniform", "A"), ("guard-uniform", "A"),
-                   ("guard-allocated", "guard-uniform"), ("D", "guard-allocated"))
+                   ("guard-allocated", "guard-uniform"), ("D", "guard-allocated"),
+                   ("history-pp2-allocated", "A"), ("guard-pp2-allocated", "guard-uniform"))
     for key, values in sorted(cells.items()):
         units = sorted({unit for unit, arm in values})
         assert len(units) == (13 if key[2] == 1 else 3)
