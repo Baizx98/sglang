@@ -23,8 +23,17 @@ def select(pool, ranks, size):
     return pool[np.argpartition(ranks[pool], -size)[-size:]]
 
 
+def retain_probation(eligible, fresh, rank, capacity, probation):
+    core = select(eligible, rank, capacity)
+    overflow = np.setdiff1d(eligible, core, assume_unique=True)
+    if len(overflow) > probation:
+        priority = np.isin(overflow, fresh, assume_unique=True) * len(rank) + rank[overflow]
+        overflow = overflow[np.argpartition(priority, -probation)[-probation:]]
+    return core, overflow
+
+
 def decode(demand, ranks, hints, capacity, batch):
-    nsteps, universe = ranks.shape
+    nsteps = len(ranks)
     delta = dict.fromkeys(REBATE, np.empty(0, dtype=np.int32))
     delta_miss = dict.fromkeys(REBATE, 0)
     base = early = current = delayed = np.empty(0, dtype=np.int32)
@@ -80,13 +89,8 @@ def decode(demand, ranks, hints, capacity, batch):
             observed = np.union1d(hot, transient)
             fresh_fetch = np.setdiff1d(ids, observed, assume_unique=True)
             eligible = np.union1d(np.union1d(hot, ids), transient[now[transient] > 0])
-            new_hot = select(eligible, rank, capacity)
-            overflow = np.setdiff1d(eligible, new_hot, assume_unique=True)
-            priority = (np.isin(overflow, fresh_fetch, assume_unique=True) * universe
-                        + rank[overflow])
-            retain = offset * batch
-            if len(overflow) > retain:
-                overflow = overflow[np.argpartition(priority, -retain)[-retain:]]
+            new_hot, overflow = retain_probation(eligible, fresh_fetch, rank, capacity,
+                                                 offset * batch)
             leases[offset] = new_hot, overflow
             assert len(new_hot) + len(overflow) <= capacity + offset * batch
 
