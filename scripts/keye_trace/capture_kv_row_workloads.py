@@ -92,10 +92,11 @@ def freeze(out, agent, chat):
     return rows
 
 
-def capture(out, rows, steps, port):
-    devices = inventory(GPUS, require_idle=True)
+def capture(out, rows, steps, port, solo):
+    gpus = GPUS[:1] if solo else GPUS
+    devices = inventory(gpus, require_idle=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("KEYE_", "SGLANG_"))}
-    opts = dict(CUDA_VISIBLE_DEVICES=",".join(GPUS),
+    opts = dict(CUDA_VISIBLE_DEVICES=",".join(gpus),
                 KEYE_SM80_DSA="1", KEYE_SM80_EXACT_TOPK="1", KEYE_SM80_PREFILL_SCORE_CHUNK="64",
                 KEYE_LAYER_REPLAY_DIR=str(out / "fixtures"),
                 KEYE_LAYER_REPLAY_LAYERS=",".join(map(str, LAYERS)), KEYE_LAYER_REPLAY_STEPS=str(steps),
@@ -105,12 +106,14 @@ def capture(out, rows, steps, port):
     command = [sys.executable, "-m", "sglang.launch_server", "--model-path",
                "/Tan/model/Keye-VL-2.0-30B-A3B", "--attention-backend", "keye_sa",
                "--trust-remote-code", "--host", "127.0.0.1", "--port", str(port),
-               "--pp-size", "2", "--tp-size", "1", "--max-running-requests", "1",
+               "--pp-size", str(len(gpus)), "--tp-size", "1", "--max-running-requests", "1",
                "--context-length", "33792", "--max-total-tokens", "35072",
                "--chunked-prefill-size", "4096", "--mem-fraction-static", ".90",
                "--disable-cuda-graph", "--disable-custom-all-reduce", "--disable-radix-cache",
                "--disable-overlap-schedule", "--dtype", "bfloat16",
                "--random-seed", str(SEED), "--skip-server-warmup"]
+    if solo:
+        command += ["--cpu-offload-gb", "28"]
     save(out / "launch.json", dict(devices=devices, cmd=command, env=opts, input_sha256=digest(out/"requests.jsonl"),
          commit=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip(),
          steps=steps, contract="Exact BF16 natively selected Decode on real prompts. Capture only."))
@@ -134,7 +137,7 @@ def capture(out, rows, steps, port):
                        sampling_params=dict(temperature=0, max_new_tokens=steps+1, ignore_eos=True)))
             assert len(ans["output_ids"]) == steps + 1
             for layer in LAYERS:
-                rank = int(layer >= 24)
+                rank = int(not solo and layer >= 24)
                 prefix = out / "fixtures" / f"{r['rid']}_layer{layer:02d}_rank{rank:02d}_"
                 assert Path(str(prefix)+"history.pt").is_file()
                 for t in range(steps):
@@ -159,11 +162,13 @@ def main():
     p.add_argument("--out",type=Path,required=True)
     p.add_argument("--steps",type=int,default=16)
     p.add_argument("--port",type=int,default=31402)
+    p.add_argument("--solo-a6000", action="store_true",
+                   help="Collect inputs with CPU weight offload, without a second GPU")
     cfg=p.parse_args()
     out=cfg.out.resolve()
     out.mkdir(parents=True,exist_ok=True)
     rows=freeze(out,cfg.agent.resolve(),cfg.chat.resolve())
-    capture(out,rows,cfg.steps,cfg.port)
+    capture(out,rows,cfg.steps,cfg.port,cfg.solo_a6000)
 
 
 if __name__=="__main__":
