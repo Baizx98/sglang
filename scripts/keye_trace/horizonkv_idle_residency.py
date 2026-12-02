@@ -16,7 +16,8 @@ from horizonkv_packed_row import load_case, read_capture
 from horizonkv_session_budget import SEED, clean
 
 POLICIES = ("lru", "lfu4", "guard4", "guard16", "lease256", "ready256", "lease512",
-            "lease256-charged", "turn-lru", "turn-guard", "turn-early", "turn-guard-charged")
+            "lease256-charged", "turn-lru", "turn-guard", "turn-early", "turn-guard-charged",
+            "turn-early-expire", "turn-early-expire-lru", "turn-early-expire-charged")
 EMPTY = np.empty(0, dtype=np.int32)
 ORACLE = None
 
@@ -128,6 +129,7 @@ def replay(ticks, sizes, capacity, issue, policy):
     discarded=np.zeros(n,dtype=bool)
     anchor=np.zeros(n,dtype=bool)
     owner_turn=np.full(len(sizes),-1,dtype=np.int16)
+    local_step=np.full(len(sizes),-1,dtype=np.int16)
     last_turn=np.full(n,-2,dtype=np.int16)
     turn_streak=np.zeros(n,dtype=np.uint8)
     last_early=np.full(n,-2,dtype=np.int16)
@@ -140,10 +142,12 @@ def replay(ticks, sizes, capacity, issue, policy):
     lease=512 if policy=="lease512" else 256
     is_lease="lease" in policy or policy=="ready256"
     across_calls=policy.startswith("turn-")
+    early_policy=policy.startswith("turn-early")
+    expiring=policy.startswith("turn-early-expire")
     budget_meta=0
     if policy=="lease256-charged":
         budget_meta=2*n+lease*len(sizes)*4
-    elif policy=="turn-guard-charged":
+    elif policy in ("turn-guard-charged","turn-early-expire-charged"):
         budget_meta=3*n
     charge=(budget_meta+2047)//2048
     half=16 if policy=="guard16" else 4
@@ -171,6 +175,7 @@ def replay(ticks, sizes, capacity, issue, policy):
             owner_turn[i]+=1
         phase0=0
         for i,local,d,p in event.run:
+            local_step[i]=local
             d=d+offsets[i]
             wanted=p[:issue]+offsets[i]
             if len(p):
@@ -199,7 +204,7 @@ def replay(ticks, sizes, capacity, issue, policy):
                 turn_streak[newly_used]=np.where(last_turn[newly_used]==now-1,
                                                   turn_streak[newly_used]+1, 1)
                 last_turn[newly_used]=now
-                if local<4 and policy=="turn-early":
+                if local<4 and early_policy:
                     first=d[last_early[d]!=now]
                     early_streak[first]=np.where(last_early[first]==now-1,early_streak[first]+1,1)
                     last_early[first]=now
@@ -232,12 +237,18 @@ def replay(ticks, sizes, capacity, issue, policy):
                 if policy=="ready256":
                     held &= np.isin(owner[pool],list(event.ready))
                 if across_calls:
-                    owner_epoch=owner_turn[owner[pool]]
-                    streak=early_streak[pool] if policy=="turn-early" else turn_streak[pool]
-                    observed=last_early[pool] if policy=="turn-early" else last_turn[pool]
-                    since=dormant_since[owner[pool]]
+                    pool_owner=owner[pool]
+                    owner_epoch=owner_turn[pool_owner]
+                    streak=early_streak[pool] if early_policy else turn_streak[pool]
+                    observed=last_early[pool] if early_policy else last_turn[pool]
+                    since=dormant_since[pool_owner]
                     held=(streak>=2) & (owner_epoch-observed<=1) & ((since<0)|(t-since<=64))
-                    if policy=="turn-lru":
+                    if expiring:
+                        # Give an already-used row back to the regular rank.
+                        # After the fourth step the earlier call adds no priority.
+                        active_window=(local_step[pool_owner]<3)&(observed<owner_epoch)
+                        held &= (since>=0)|active_window
+                    if policy in ("turn-lru","turn-early-expire-lru"):
                         protected=age==0
                         value=real_last[pool]
                 # Lease priority remains below the active true-reuse protection.
@@ -272,7 +283,7 @@ def oracle_stream(ticks, sizes, issue, preserve):
 
 
 def work(task):
-    dataset, fold, group, sessions, layer, max_steps, dialogue, oracle_only = task
+    dataset, fold, group, sessions, layer, max_steps, dialogue, oracle_only, policies = task
     streams=[[record(r,layer,max_steps,dialogue) for r in rows] for _,rows in sessions]
     sizes=[max(x.prompt+len(x.frames) for x in calls) for calls in streams]
     rows=[]
@@ -297,7 +308,7 @@ def work(task):
                                      persistent_prefix=keep,total_h2d_rows=int(len(hits)-hits.sum())))
             continue
         for cap in (2048,4096):
-            for mode in POLICIES:
+            for mode in policies:
                 stats, tail, charge=replay(ticks,sizes,cap*batch,issue,mode)
                 rows.append(dict(common,capacity_per_active_request=cap,policy=mode,
                                  metadata_rows=charge,p95_demand_loads=tail,**stats))
@@ -313,8 +324,10 @@ def main():
     p.add_argument("--steps",default=24,type=int)
     p.add_argument("--workers",default=12,type=int)
     p.add_argument("--oracle-only",action="store_true")
+    p.add_argument("--policies",nargs="+",choices=POLICIES,default=POLICIES)
     cfg=p.parse_args()
-    tasks=[task+(cfg.oracle_only,) for task in cohort(cfg.agent,cfg.dialogue,cfg.layers,cfg.steps)]
+    tasks=[task+(cfg.oracle_only,cfg.policies)
+           for task in cohort(cfg.agent,cfg.dialogue,cfg.layers,cfg.steps)]
     cfg.out.mkdir(exist_ok=True,parents=True)
     global ORACLE
     if cfg.oracle_only:
@@ -325,7 +338,8 @@ def main():
             rows.extend(result)
             print(f"{i}/{len(tasks)}",flush=True)
     export(cfg.out/("turn-idle-oracle.csv" if cfg.oracle_only else "turn-idle-residency.csv"),rows)
-    save(cfg.out/"manifest.json",dict(layers=cfg.layers,captured_step_cap=cfg.steps,seed=SEED,rows=len(rows),
+    save(cfg.out/"manifest.json",dict(layers=cfg.layers,captured_step_cap=cfg.steps,
+         seed=SEED,rows=len(rows),policies=cfg.policies,oracle_only=cfg.oracle_only,
          agent=str(cfg.agent.resolve()),dialogue=str(cfg.dialogue.resolve()),code_sha=digest(Path(__file__)),
          groups={f"{d}-{f}-{g}":[n for n,_ in rows] for d,f,g,rows,*_ in tasks},
          dataset_digest={n:digest(cfg.agent/"cohort-v2"/f"{n}-requests.jsonl") for n in ("swe","bfcl")},
