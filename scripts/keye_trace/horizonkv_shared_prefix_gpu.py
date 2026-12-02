@@ -22,18 +22,23 @@ def selection(records, layer, bases):
     return demand, hint
 
 
-def build(demand, hints, aliases, bases, capacity, issue, pool, share):
+def build(demand, hints, aliases, bases, capacity, issue, pool, mode):
     cache = Retain(len(aliases), capacity, "lfu4")
-    labels = aliases if share else np.arange(len(aliases), dtype=np.int32)
+    labels = aliases if mode != "private" else np.arange(len(aliases), dtype=np.int32)
     resident, plan, truth = {}, [], []
     used = np.zeros(pool, dtype=bool)
     for t, (ids, candidate) in enumerate(zip(demand, hints, strict=True)):
         logical = attention_rows(ids, bases)
-        exact = np.unique(labels[ids])
-        pred = np.unique(labels[np.concatenate([x[:issue] for x in candidate])])
+        logical_exact = labels[ids]
+        logical_pred = labels[np.concatenate([x[:issue] for x in candidate])]
+        exact = np.unique(logical_exact)
+        pred = np.unique(logical_pred)
         speculate = np.setdiff1d(pred, cache.resident, assume_unique=True)
         visible = np.union1d(cache.resident, speculate)
         missing = np.setdiff1d(exact, visible, assume_unique=True)
+        if mode == "canonical-duplicate-dma":
+            speculate = logical_pred[np.isin(logical_pred, speculate)]
+            missing = logical_exact[np.isin(logical_exact, missing)]
         used.fill(False)
         used[list(resident.values())] = True
         free = np.flatnonzero(~used)
@@ -73,12 +78,16 @@ def main():
     p.add_argument("--capacity", nargs="+", type=int, default=[1024, 2048, 4096])
     p.add_argument("--issues", nargs="+", type=int, default=[0, 512])
     p.add_argument("--windows", nargs="+", choices=("closed", "native"), default=["native"])
+    p.add_argument("--modes", nargs="+", choices=("private", "canonical-duplicate-dma", "shared"),
+                   default=["private", "canonical-duplicate-dma", "shared"])
     cfg = p.parse_args()
     assert os.environ.get("CUDA_VISIBLE_DEVICES") == GPU and torch.cuda.device_count() == 1
     assert "A6000" in torch.cuda.get_device_name()
     torch.set_num_threads(2)
     root, out = cfg.source.resolve(), cfg.out.resolve()
     out.mkdir(exist_ok=True, parents=True)
+    source_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    source_hash = digest(Path(__file__))
     cases = [x for x in group_cases(read_inputs(root), "test") if x[0] in cfg.unit]
     assert len(cases) == len(set(cfg.unit))
     rows = []
@@ -95,18 +104,19 @@ def main():
                     for p in cfg.issues:
                         peak = batch * (c + K + max(cfg.issues))
                         data.allocate_pool(peak)
-                        for arm in rng.permutation(("private", "shared")):
-                            plan, gold = build(ds, ps, alias, bases, c * batch, p, peak, arm == "shared")
+                        for arm in rng.permutation(cfg.modes):
+                            plan, gold = build(ds, ps, alias, bases, c * batch, p, peak, arm)
                             steps = [as_cuda(s) for s in plan]
                             check(data, steps, gold)
                             for window in cfg.windows:
                                 ms, _ = timings(data, steps, native if window == "native" else None,
                                                 cfg.repeats, 1)
                                 loads = sum(len(s.demand_source) + len(s.prefetch_source) for s in plan)
+                                first = len(plan[0].demand_source) + len(plan[0].prefetch_source)
                                 rows.extend(dict(unit=unit, dataset=dataset, length=length, layer=layer,
                                                  common_prompt_tokens=common, capacity_per_request=c,
                                                  issue=p, mode=arm, windows=window, physical_rows=peak,
-                                                 steps=len(ds), h2d_rows=loads, repeats=i,
+                                                 steps=len(ds), h2d_rows=loads, first_step_rows=first, repeats=i,
                                                  elapsed_us=elapsed) for i, elapsed in enumerate(ms))
             del data, native
             print(unit, flush=True)
@@ -114,7 +124,7 @@ def main():
     save(out / "manifest.json", dict(
         source=str(root), gpu=GPU, cuda=torch.version.cuda, torch=str(torch.__version__),
         input_sha256={f: digest(root / f) for f in ("requests.jsonl", "events/manifest.jsonl")},
-        commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(), rows=len(rows),
+        commit=source_commit, code_sha256=source_hash, rows=len(rows),
         params={k: str(v) if isinstance(v, Path) else v for k, v in vars(cfg).items()},
         contract="Actual transfers and Keye sparse attention on real access addresses. "
                  "Seeded BF16 payload tied to the canonical identity, and offline cache plans."))
