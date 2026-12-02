@@ -123,7 +123,7 @@ def schedule(demand, query, topk, offsets, capacity, arena, predicted=None, scor
 
 
 class Runner:
-    def __init__(self, words, table, arena, current_ids, prefetch=False):
+    def __init__(self, words, table, arena, current_ids, prefetch_mode=None):
         data,offsets,sizes,_=encode(words,table)
         self.row=pinned(data)
         self.raw=pinned(words.view(np.uint8))
@@ -141,7 +141,8 @@ class Runner:
             payload = torch.as_tensor(current, device="cuda").view(torch.bfloat16)
             tensor[arena:].copy_(payload.reshape(-1, HEADS, HEAD_DIM))
         self.workspace=KeyeDSAWorkspace()
-        self.prefetch_stream = torch.cuda.Stream() if prefetch else None
+        self.prefetch_mode = prefetch_mode
+        self.prefetch_stream = torch.cuda.Stream() if prefetch_mode == "overlap" else None
 
     def copy(self, src, dst, mode):
         n = src.numel()
@@ -165,11 +166,13 @@ class Runner:
                 self.prefetch_stream.wait_stream(main)
                 with torch.cuda.stream(self.prefetch_stream):
                     self.copy(s.prefetch_src, s.prefetch_dst, mode)
-                if attention:
-                    # Re-run only selection on actual target-layer scores to
-                    # supply a measured overlap window. The captured logical
-                    # order drives verification and dispatch.
-                    torch.topk(s.indexer_scores, K, sorted=False)
+            elif self.prefetch_mode == "serial":
+                self.copy(s.prefetch_src, s.prefetch_dst, mode)
+            if self.prefetch_mode is not None and attention:
+                # Re-run only selection on actual target-layer scores. The
+                # captured logical order drives verification and dispatch.
+                torch.topk(s.indexer_scores, K, sorted=False)
+            if self.prefetch_stream is not None:
                 main.wait_stream(self.prefetch_stream)
             self.copy(s.src, s.dst, mode)
             if verify:
@@ -259,6 +262,8 @@ def main():
     p.add_argument("--repeats",type=int,default=9)
     p.add_argument("--inner",type=int,default=5)
     p.add_argument("--prefetch-width", type=int, default=0)
+    p.add_argument("--prefetch-mode", choices=("overlap", "serial"), default="overlap")
+    p.add_argument("--units", nargs="+", help="Time only the named replay waves")
     p.add_argument("--single",action="store_true")
     p.add_argument("--smoke",action="store_true")
     cfg=p.parse_args()
@@ -271,6 +276,10 @@ def main():
     jobs=list(waves(rows,cfg.single))
     if cfg.smoke:
         jobs=jobs[:1]
+    if cfg.units:
+        jobs = [(name, rows) for name, rows in jobs if name in cfg.units]
+        if {name for name, _ in jobs} != set(cfg.units):
+            p.error("--units names an unavailable workload")
     cfg.out.mkdir(exist_ok=True,parents=True)
     tables=np.load(cfg.tables)
     data=[]
@@ -295,7 +304,7 @@ def main():
                 arena = (max(cfg.caps) + K + cfg.prefetch_width) * len(records)
                 current_ids = (offsets[1:][None, :] - steps + np.arange(steps)[:, None]).ravel()
                 engine = Runner(np.concatenate([p[0] for p in cases]), tables[f"layer{layer:02}"],
-                                arena, current_ids, cfg.prefetch_width > 0)
+                                arena, current_ids, cfg.prefetch_mode if cfg.prefetch_width else None)
                 directory_bytes = engine.offsets.nbytes + engine.table.nbytes
                 directory_rows = math.ceil(directory_bytes / RAW_BYTES)
                 for c in cfg.caps:
@@ -340,9 +349,10 @@ def main():
          commit=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip(),
          rows=len(data),dims=dict(heads=HEADS,head_dim=HEAD_DIM),steps=steps,
          prefetch_width=cfg.prefetch_width,
+         prefetch_mode=cfg.prefetch_mode if cfg.prefetch_width else None,
          tail_timing="Inside the final graph replay of each sample, excludes the first step.",
          contract="Held-out real Keye BF16 payload and access addresses. For nonzero prefetch, "
-                  "a second stream issues misses from same-state previous-layer predictions. "
+                  "a separate or common stream issues misses from same-state previous-layer predictions. "
                   "With attention, the main stream reruns Top-k on the captured exact scores, "
                   "which supplies a selection-only overlap window. "
                   "Historical gather; native DSA gets the original Top-k order and local current KV. "
