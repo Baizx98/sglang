@@ -54,7 +54,8 @@ def launch(root, mode, cfg, waves):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("KEYE_", "SGLANG_"))}
     options = dict(
         CUDA_VISIBLE_DEVICES=",".join(GPUS), KEYE_SM80_DSA="1", KEYE_SM80_EXACT_TOPK="1",
-        KEYE_HORIZON_STORAGE="lru", KEYE_HORIZON_CACHE_TOKENS=str(cfg.capacity * BATCH),
+        KEYE_HORIZON_STORAGE="lru", KEYE_HORIZON_HOST_RADIX="1",
+        KEYE_HORIZON_CACHE_TOKENS=str(cfg.capacity * BATCH),
         KEYE_HORIZON_COMPACT_BATCH_KV="1" if mode == "compact" else "0",
         KEYE_HORIZON_PROBE_DIR=str(root / "probe"), KEYE_HORIZON_RID_PREFIX=PREFIX,
         KEYE_HORIZON_SELECTION_PREFIX=PREFIX, KEYE_HORIZON_SAVE_SET_STEPS="0",

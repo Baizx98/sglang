@@ -333,8 +333,17 @@ class KeyeSparseAttnBackend(AttentionBackend):
 
         if storage_mode() != "hbm":
             args = model_runner.server_args
-            if not args.disable_cuda_graph or not args.disable_radix_cache or self.deterministic_topk:
-                raise ValueError("Horizon host prototype requires eager execution, disabled radix cache and logical top-k")
+            if not args.disable_cuda_graph or self.deterministic_topk:
+                raise ValueError("Horizon host prototype requires eager execution and logical top-k")
+            if not args.disable_radix_cache:
+                # Plain RadixCache aliases existing slot IDs. The host store
+                # invalidates a resident copy on every new write to that ID.
+                # Hierarchical caches and speculative verification may move
+                # payloads through the unsupported GPU cache-copy hooks.
+                if (os.getenv("KEYE_HORIZON_HOST_RADIX") != "1" or args.enable_hierarchical_cache
+                        or args.enable_hisparse or args.speculative_algorithm is not None
+                        or hasattr(model_runner.token_to_kv_pool.horizon_store, "studies")):
+                    raise ValueError("Horizon host prefix sharing requires the opt-in plain radix path")
         self.use_sm80_dsa = _use_sm80_dsa
         self.sm80_workspace = KeyeDSAWorkspace() if self.use_sm80_dsa else None
         if self.use_sm80_dsa:
