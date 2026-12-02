@@ -3,6 +3,7 @@ import argparse
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from itertools import chain
+import json
 from pathlib import Path
 import subprocess
 
@@ -25,9 +26,11 @@ def read_inputs(root):
     chunks = {(r["request_id"], r["target_layer_id"]): root / "events" / r["file"]
               for r in jsonl(root / "events/manifest.jsonl")}
     cohorts = defaultdict(list)
+    config = root / "run-config.json"
+    steps = json.loads(config.read_text())["steps"] if config.is_file() else 64
     for r in jsonl(root / "requests.jsonl"):
         assert len(r["input_ids"]) == r["prompt_tokens"]
-        r["steps"] = 64
+        r["steps"] = steps
         r["chunks"] = {l: chunks[r["rid"], l] for l in LAYERS}
         cohorts[r["dataset"], r["split"], r["length_bucket_upper"]].append(r)
     return cohorts

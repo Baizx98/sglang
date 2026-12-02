@@ -31,18 +31,25 @@ def measure(q, keys, values, misses, scale):
         w = np.exp(s - s.max(axis=1, keepdims=True))
         w /= w.sum(axis=1, keepdims=True)
         exact = w @ v
-        vmax = norm(v, axis=1).max()
-        delta_bound = w[:, misses] * (norm(v[misses], axis=1) / max(vmax, 1e-12))
-        order = np.argsort(delta_bound.max(axis=0))
-        progression = delta_bound[:, order].cumsum(axis=1).max(axis=0)
-        indices = np.flatnonzero(misses)[order]
-        for eps in EPS:
-            count = np.searchsorted(progression, eps, side="right")
-            removed = indices[:count]
-            actual = norm(w[:, removed] @ v[removed], axis=1).max() / max(vmax, 1e-12)
-            assert actual <= eps + 1e-9
-            rel = norm(w[:, removed] @ v[removed], axis=1) / np.maximum(norm(exact, axis=1), 1e-12)
-            out.append((h, eps, len(indices), count, float(actual), float(rel.max())))
+        vmax = max(float(norm(v, axis=1).max()), 1e-12)
+        delta_bound = w[:, misses] * norm(v[misses], axis=1)
+        available = w[:, ~misses] @ v[~misses]
+        min_norm = np.maximum(0, norm(available, axis=1) - delta_bound.sum(axis=1))
+        for mode, scale in (("max-value", np.full(len(w), vmax)), ("relative", min_norm)):
+            normalized = np.divide(delta_bound, scale[:, None],
+                                   out=np.where(delta_bound > 0, np.inf, 0.0),
+                                   where=scale[:, None] > 0)
+            order = np.argsort(normalized.max(axis=0))
+            progression = normalized[:, order].cumsum(axis=1).max(axis=0)
+            indices = np.flatnonzero(misses)[order]
+            for eps in EPS:
+                count = np.searchsorted(progression, eps, side="right")
+                removed = indices[:count]
+                actual = norm(w[:, removed] @ v[removed], axis=1)
+                rel = actual / np.maximum(norm(exact, axis=1), 1e-12)
+                assert ((actual / vmax).max() if mode == "max-value" else rel.max()) <= eps + 1e-9
+                out.append((h, mode, eps, len(indices), count,
+                            float(actual.max() / vmax), float(rel.max())))
     return out
 
 
@@ -86,10 +93,10 @@ def worker(task):
             for c, policy in probes.items():
                 miss = ~np.isin(ids, policy.resident) & (ids != at)
                 metrics = measure(exact_q, exact_k, exact_v, miss, 1 / np.sqrt(keys.shape[-1]))
-                for h, eps, n, skipped, relative_bound, relative_actual in metrics:
+                for h, mode, eps, n, skipped, relative_bound, relative_actual in metrics:
                     rows.append(dict(unit=rid, layer=layer, tp_rank=rank, step=t, kv_head=h,
                                      prompt_tokens=request["prompt_tokens"], workload=request["workload"],
-                                     capacity=c, epsilon=eps, miss_heads=n, skipped_heads=skipped,
+                                     capacity=c, mode=mode, epsilon=eps, miss_heads=n, skipped_heads=skipped,
                                      error_over_vmax=relative_bound, error_over_attn=relative_actual))
         for policy in probes.values():
             policy.commit(demand, t)
@@ -139,8 +146,8 @@ def main():
              input_sha256={f.name: digest(f) for f in files}, eps=EPS, steps=STEPS,
              code_sha256=digest(Path(__file__)), rows=len(rows), seed=None,
              commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-             contract="Exact softmax using FP64 probabilities of float32 QK. V head omitted only "
-                      "if the triangle inequality certifies an output error relative to max V norm."))
+             contract="FP64 softmax of float32 QK. V heads omitted only when a local bound passes, "
+                      "relative to max V norm or a lower bound from already-resident values."))
     print(out, flush=True)
 
 
