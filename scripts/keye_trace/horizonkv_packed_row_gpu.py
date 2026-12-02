@@ -205,24 +205,31 @@ def timings(engine, steps, matched, cfg, random):
         for attention in (False,True):
             engine.run(plan,name,attention)
             graph=torch.cuda.CUDAGraph()
+            tail_start = torch.cuda.Event(enable_timing=True, external=True)
+            tail_end = torch.cuda.Event(enable_timing=True, external=True)
             with torch.cuda.graph(graph):
-                engine.run(plan,name,attention)
-            graphs[(name,attention)]=graph
+                engine.run(plan[:1], name, attention)
+                tail_start.record()
+                engine.run(plan[1:], name, attention)
+                tail_end.record()
+            graphs[(name,attention)] = graph, tail_start, tail_end
     settings=list(graphs)
     for _ in range(3):
         for index in random.permutation(len(settings)):
-            graphs[settings[index]].replay()
+            graphs[settings[index]][0].replay()
     torch.cuda.synchronize()
     for repeat in range(cfg.repeats):
         for index in random.permutation(len(settings)):
             mode,attention=settings[index]
+            graph, tail_start, tail_end = graphs[mode, attention]
             start,end=torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)
             start.record()
             for _ in range(cfg.inner):
-                graphs[mode,attention].replay()
+                graph.replay()
             end.record()
             end.synchronize()
-            yield mode,attention,repeat,start.elapsed_time(end)*1000/cfg.inner
+            yield (mode, attention, repeat, start.elapsed_time(end)*1000/cfg.inner,
+                   tail_start.elapsed_time(tail_end)*1000)
 
 
 def waves(rows, single):
@@ -304,7 +311,7 @@ def main():
                     matched_predictions = np.concatenate([s.prefetch_src.cpu().numpy() for s in matched])
                     pref_consumed = sum(s.consumed_prefetch for s in plan)
                     matched_consumed = sum(s.consumed_prefetch for s in matched)
-                    for mode, attn, repeat, us in timings(engine, plan, matched, cfg, random):
+                    for mode, attn, repeat, us, tail_us in timings(engine, plan, matched, cfg, random):
                         equal_hbm = mode == "row-packed-same-hbm"
                         packed = mode.startswith("row-packed")
                         transferred = matched_ids if equal_hbm else ids
@@ -317,6 +324,7 @@ def main():
                                          steps=len(plan),verified_steps=checked,mode=mode,with_attention=attn,
                                          repeat=repeat,logical_misses=len(transferred),
                                          host_record_bytes=n+prefetch_bytes,elapsed_us=us,
+                                         tail_elapsed_us=tail_us,
                                          resident_rows=capacity-directory_rows if equal_hbm else capacity,
                                          directory_bytes=directory_bytes if packed else 0,
                                          prefetch_width=cfg.prefetch_width, demand_bytes=n,
@@ -332,6 +340,7 @@ def main():
          commit=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip(),
          rows=len(data),dims=dict(heads=HEADS,head_dim=HEAD_DIM),steps=steps,
          prefetch_width=cfg.prefetch_width,
+         tail_timing="Inside the final graph replay of each sample, excludes the first step.",
          contract="Held-out real Keye BF16 payload and access addresses. For nonzero prefetch, "
                   "a second stream issues misses from same-state previous-layer predictions. "
                   "With attention, the main stream reruns Top-k on the captured exact scores, "
