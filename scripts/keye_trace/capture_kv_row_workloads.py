@@ -42,12 +42,13 @@ def agent_inputs(root):
     return inputs
 
 
-def chat_inputs(root):
+def chat_inputs(root, sessions=4, turns=2, calibration_sessions=1):
     import pyarrow.parquet as pq
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained("/Tan/model/Keye-VL-2.0-30B-A3B", trust_remote_code=True)
     found = []
+    selected = 0
     for f in sorted(root.glob("*.parquet")):
         parquet = pq.ParquetFile(f)
         for batch in parquet.iter_batches(batch_size=256, columns=["conversation_id", "conversation", "language"]):
@@ -66,27 +67,30 @@ def chat_inputs(root):
                         ids = tok.encode(prompt, add_special_tokens=False)
                         if 3072 <= len(ids) <= 32768:
                             eligible.append((i // 2, ids))
-                if len(eligible) < 2:
+                if len(eligible) < turns:
                     continue
                 session = row["conversation_id"]
-                for t, ids in (eligible[0], eligible[-1]):
-                    found.append(dict(dataset="LMSYS-Chat-1M", split="calibration" if len(found)<2 else "test",
+                positions = [i*(len(eligible)-1)//(turns-1) for i in range(turns)]
+                for index in positions:
+                    t, ids = eligible[index]
+                    found.append(dict(dataset="LMSYS-Chat-1M", split="calibration" if selected < calibration_sessions else "test",
                                       session=session, turn=t, source_rid=f"{session}:{t}", input_ids=ids))
-                if len(found) >= 8:
-                    # Keep both turns of the first conversation in calibration.
+                selected += 1
+                if selected == sessions:
                     return found
     raise ValueError("Insufficient multi-turn chat dialogues")
 
 
-def freeze(out, agent, chat):
-    rows = agent_inputs(agent) + chat_inputs(chat)
+def freeze(out, agent, chat, history_only=False):
+    rows = (chat_inputs(chat, sessions=6, turns=4, calibration_sessions=2)
+            if history_only else agent_inputs(agent) + chat_inputs(chat))
     for i, r in enumerate(rows):
         r.update(rid=f"replay__kvrows__{i:03d}", input_sha256=hash_ids(r["input_ids"]),
                  prompt_tokens=len(r["input_ids"]))
     assert len({r["input_sha256"] for r in rows}) == len(rows)
     path = out / "requests.jsonl"
     path.write_text("".join(json.dumps(x) + "\n" for x in rows))
-    save(out / "selection.json", dict(seed=SEED, source_agent=str(agent), source_chat=str(chat),
+    save(out / "selection.json", dict(seed=SEED, source_agent=str(agent) if agent else None, source_chat=str(chat),
           requests_sha256=digest(path), layers=LAYERS, requests=[
               {k:v for k,v in r.items() if k != "input_ids"} for r in rows]))
     return rows
@@ -191,25 +195,30 @@ def main():
     p.add_argument("--chat", type=Path)
     p.add_argument("--paired-inputs", type=Path,
                    help="Capture exact and predicted selections on each held-out session's latest frozen prompt")
+    p.add_argument("--chat-history-only", action="store_true",
+                   help="Capture four paired true/predicted turns per dialogue, with six distinct conversations")
     p.add_argument("--out",type=Path,required=True)
     p.add_argument("--steps",type=int,default=16)
     p.add_argument("--port",type=int,default=31402)
     p.add_argument("--solo-a6000", action="store_true",
                    help="Collect inputs with CPU weight offload, without a second GPU")
     cfg=p.parse_args()
-    if cfg.paired_inputs and (cfg.agent or cfg.chat):
-        p.error("--paired-inputs reuses the frozen inputs and cannot be combined with --agent or --chat")
-    if not cfg.paired_inputs and not (cfg.agent and cfg.chat):
-        p.error("provide --agent and --chat, or --paired-inputs")
-    if cfg.paired_inputs and not cfg.solo_a6000:
+    if cfg.paired_inputs and (cfg.agent or cfg.chat or cfg.chat_history_only):
+        p.error("--paired-inputs reuses the frozen inputs and cannot be combined with new input options")
+    if cfg.chat_history_only and (cfg.agent or not cfg.chat):
+        p.error("--chat-history-only requires --chat and excludes --agent")
+    if not (cfg.paired_inputs or cfg.chat_history_only or (cfg.agent and cfg.chat)):
+        p.error("provide --agent and --chat, --chat with --chat-history-only, or --paired-inputs")
+    lookahead = bool(cfg.paired_inputs or cfg.chat_history_only)
+    if lookahead and not cfg.solo_a6000:
         p.error("paired same-state traces currently use --solo-a6000")
     out=cfg.out.resolve()
     out.mkdir(parents=True,exist_ok=True)
     if cfg.paired_inputs:
         rows = freeze_paired(out, cfg.paired_inputs.resolve())
     else:
-        rows = freeze(out, cfg.agent.resolve(), cfg.chat.resolve())
-    capture(out, rows, cfg.steps, cfg.port, cfg.solo_a6000, bool(cfg.paired_inputs))
+        rows = freeze(out, cfg.agent.resolve() if cfg.agent else None, cfg.chat.resolve(), cfg.chat_history_only)
+    capture(out, rows, cfg.steps, cfg.port, cfg.solo_a6000, lookahead)
 
 
 if __name__=="__main__":

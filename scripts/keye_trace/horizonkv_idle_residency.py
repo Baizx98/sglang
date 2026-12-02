@@ -5,6 +5,7 @@ from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from hashlib import sha256
+import json
 from pathlib import Path
 import subprocess
 
@@ -13,7 +14,7 @@ import numpy as np
 from horizonkv_activation_cache import arrays, digest, export, jsonl, prefix_length, read_agent, save
 from horizonkv_belady import compile_belady, pack, run
 from horizonkv_packed_row import load_case, read_capture
-from horizonkv_session_budget import SEED, clean
+from horizonkv_session_budget import SEED, chat_frames, clean
 
 POLICIES = ("lru", "lfu4", "guard4", "guard16", "lease256", "ready256", "lease512",
             "lease256-charged", "turn-lru", "turn-guard", "turn-early", "turn-guard-charged",
@@ -72,12 +73,15 @@ def cohort(agent, dialogue, layers, max_steps):
         yield ("LMSYS-Chat-1M","heldout",0,list(grouped.items()),layer,max_steps,dialogue)
 
 
-def record(row, layer, max_steps, dialogue):
+def record(row, layer, max_steps, dialogue, paired_dialogue):
     n = row["prompt_tokens"]
     if dialogue:
         _, _, steps = read_capture(dialogue)
-        _, d, _, _ = load_case(dialogue, row, layer, steps)
-        k = [(x, EMPTY) for x in d]
+        if paired_dialogue:
+            k = chat_frames(dialogue, row, layer, steps)
+        else:
+            _, d, _, _ = load_case(dialogue, row, layer, steps)
+            k = [(x, EMPTY) for x in d]
     else:
         d,p = arrays(row, layer, False)
         k = [(clean(x),clean(y)) for x,y in zip(d[:max_steps],p[:max_steps],strict=True)]
@@ -284,12 +288,15 @@ def oracle_stream(ticks, sizes, issue, preserve):
 
 def work(task):
     dataset, fold, group, sessions, layer, max_steps, dialogue, oracle_only, policies = task
-    streams=[[record(r,layer,max_steps,dialogue) for r in rows] for _,rows in sessions]
+    paired_dialogue = (bool(json.loads((dialogue/"capture-complete.json").read_text()).get("capture_lookahead"))
+                       if dialogue else False)
+    streams=[[record(r,layer,max_steps,dialogue,paired_dialogue) for r in rows]
+             for _,rows in sessions]
     sizes=[max(x.prompt+len(x.frames) for x in calls) for calls in streams]
     rows=[]
     batch=min(len(sessions)-1,4)
     # The table reports a gap in other decode steps, not a claimed tool wall time.
-    issue=0 if dialogue else 512
+    issue=0 if dialogue and not paired_dialogue else 512
     for gap in (4,32):
         ticks=list(schedule(streams,batch,gap))
         actual=sum(len(x.run) for x in ticks)
