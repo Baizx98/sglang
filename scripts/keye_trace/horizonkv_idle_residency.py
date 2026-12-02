@@ -18,7 +18,8 @@ from horizonkv_session_budget import SEED, chat_frames, clean
 
 POLICIES = ("lru", "lfu4", "guard4", "guard16", "lease256", "ready256", "lease512",
             "lease256-charged", "turn-lru", "turn-guard", "turn-early", "turn-guard-charged",
-            "turn-early-expire", "turn-early-expire-lru", "turn-early-expire-charged")
+            "turn-early-expire", "turn-early-expire-lru", "turn-early-expire-charged",
+            "bitmap-expire", "priced-lru", "priced-guard", "priced-ready")
 EMPTY = np.empty(0, dtype=np.int32)
 ORACLE = None
 
@@ -37,6 +38,53 @@ class Tick:
     run: list
     end: list
     ready: set
+
+
+class EarlyReturnHistory:
+    """Three early-access bitmaps for each independently versioned session."""
+
+    def __init__(self, sizes):
+        lengths = np.asarray(sizes, dtype=np.int32)
+        self.rows = np.cumsum(np.r_[0, lengths], dtype=np.int32)
+        self.byte_bounds = np.cumsum(np.r_[0, (lengths+7)//8], dtype=np.int32)
+        self.bits = np.zeros((3, self.byte_bounds[-1]), dtype=np.uint8)
+        self.wait = np.full(len(sizes), 16, dtype=np.float32)
+        self.observed = np.zeros(len(sizes), dtype=bool)
+
+    @property
+    def budget_bytes(self):
+        return self.bits.nbytes + self.byte_bounds.nbytes + self.wait.nbytes + self.observed.nbytes
+
+    def begin(self, owner, prefix, wait):
+        start, stop = self.byte_bounds[owner:owner+2]
+        self.bits[2, start:stop] = self.bits[1, start:stop]
+        self.bits[1, start:stop] = self.bits[0, start:stop]
+        self.bits[0, start:stop] = 0
+        boundary = start + prefix//8
+        self.bits[:, boundary+1:stop] = 0
+        if boundary < stop:
+            self.bits[:, boundary] &= np.uint8((1 << (prefix%8))-1)
+        if wait is not None:
+            self.wait[owner] = ((self.wait[owner]+wait)/2 if self.observed[owner] else wait)
+            self.observed[owner] = True
+
+    def touch(self, owner, local_ids):
+        byte = self.byte_bounds[owner] + local_ids//8
+        mask = (1 << (local_ids%8)).astype(np.uint8)
+        np.bitwise_or.at(self.bits[0], byte, mask)
+
+    def returning(self, pool, owners, stopped, local_step, tick):
+        position = pool-self.rows[owners]
+        byte = self.byte_bounds[owners] + position//8
+        mask = (1 << (position%8)).astype(np.uint8)
+        current, last, older = self.bits[:, byte]
+        idle = stopped[owners]>=0
+        waiting = tick - stopped[owners]
+        repeated_earlier = (last & older & mask)!=0
+        repeated_now = (current & last & mask)!=0
+        warm_idle = idle & (waiting<=64) & (repeated_now|repeated_earlier)
+        cold_active = ~idle & (local_step[owners]<3) & repeated_earlier & ((current & mask)==0)
+        return warm_idle, cold_active, waiting
 
 
 def cohort(agent, dialogue, layers, max_steps):
@@ -148,11 +196,15 @@ def replay(ticks, sizes, capacity, issue, policy):
     across_calls=policy.startswith("turn-")
     early_policy=policy.startswith("turn-early")
     expiring=policy.startswith("turn-early-expire")
+    price=policy.startswith("priced-")
+    bitmap=EarlyReturnHistory(sizes) if (price or policy=="bitmap-expire") else None
     budget_meta=0
     if policy=="lease256-charged":
         budget_meta=2*n+lease*len(sizes)*4
     elif policy in ("turn-guard-charged","turn-early-expire-charged"):
         budget_meta=3*n
+    elif bitmap is not None:
+        budget_meta=bitmap.budget_bytes
     charge=(budget_meta+2047)//2048
     half=16 if policy=="guard16" else 4
     p95=[]
@@ -161,6 +213,9 @@ def replay(ticks, sizes, capacity, issue, policy):
         hints[prior_hints]=0
         current_hints=[]
         for i,prefix in event.start:
+            if bitmap is not None:
+                wait = t-dormant_since[i] if dormant_since[i]>=0 else None
+                bitmap.begin(i, prefix, wait)
             a,b=offsets[i:i+2]
             k=slice(a+prefix,b)
             resident[k]=False
@@ -180,6 +235,8 @@ def replay(ticks, sizes, capacity, issue, policy):
         phase0=0
         for i,local,d,p in event.run:
             local_step[i]=local
+            if bitmap is not None and local<4:
+                bitmap.touch(i, d)
             d=d+offsets[i]
             wanted=p[:issue]+offsets[i]
             if len(p):
@@ -255,6 +312,25 @@ def replay(ticks, sizes, capacity, issue, policy):
                     if policy in ("turn-lru","turn-early-expire-lru"):
                         protected=age==0
                         value=real_last[pool]
+                if bitmap is not None:
+                    owners=owner[pool]
+                    waiting, starting, elapsed=bitmap.returning(pool,owners,dormant_since,local_step,t)
+                    if policy=="bitmap-expire":
+                        held=waiting|starting
+                    else:
+                        ready=np.isin(owners,list(event.ready))
+                        if policy=="priced-ready":
+                            waiting &= ready
+                        # Use only observed waits, joined readiness and the
+                        # past early-access intersections, never wake_at.
+                        estimated=bitmap.wait[owners]
+                        delay=np.where(ready,0,np.abs(elapsed-estimated))
+                        bonus=np.where(starting,.5,np.where(waiting,.5/(1+delay),0))
+                        if policy=="priced-guard":
+                            value=np.maximum(value,bonus)
+                        else:
+                            protected=age==0
+                            value=np.maximum(1.0/(age+1),bonus)
                 # Lease priority remains below the active true-reuse protection.
                 order=np.lexsort((pool,real_last[pool],value,held,protected))
             killed=pool[order[:excess]]
