@@ -159,7 +159,8 @@ def schedule(streams, batch, gap):
             if t+1==len(call.frames):
                 state[i]+=1
                 end.append((i, call.prompt))
-                wake[i]=now+gap+1
+                delay = (4, 32)[(i + state[i]) % 2] if gap=="mixed" else gap
+                wake[i]=now+delay+1
             else:
                 running[i]+=1
         for i,_ in end:
@@ -376,7 +377,7 @@ def oracle_stream(ticks, sizes, issue, preserve):
 
 
 def work(task):
-    dataset, fold, group, sessions, layer, max_steps, dialogue, oracle_only, policies = task
+    dataset, fold, group, sessions, layer, max_steps, dialogue, oracle_only, policies, gaps = task
     paired_dialogue = (bool(json.loads((dialogue/"capture-complete.json").read_text()).get("capture_lookahead"))
                        if dialogue else False)
     streams=[[record(r,layer,max_steps,dialogue,paired_dialogue) for r in rows]
@@ -386,7 +387,7 @@ def work(task):
     batch=min(len(sessions)-1,4)
     # The table reports a gap in other decode steps, not a claimed tool wall time.
     issue=0 if dialogue and not paired_dialogue else 512
-    for gap in (4,32):
+    for gap in gaps:
         ticks=list(schedule(streams,batch,gap))
         actual=sum(len(x.run) for x in ticks)
         assert actual==sum(len(call.frames) for calls in streams for call in calls)
@@ -422,10 +423,12 @@ def main():
     p.add_argument("--oracle-only",action="store_true")
     p.add_argument("--policies",nargs="+",choices=POLICIES,default=POLICIES)
     p.add_argument("--datasets",nargs="+",help="Replay only the named datasets")
+    p.add_argument("--gaps",nargs="+",choices=("4","32","mixed"),default=("4","32"))
     cfg=p.parse_args()
     code_sha=digest(Path(__file__))
     commit=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip()
-    tasks=[task+(cfg.oracle_only,cfg.policies)
+    gaps=tuple(int(gap) if gap.isdecimal() else gap for gap in cfg.gaps)
+    tasks=[task+(cfg.oracle_only,cfg.policies,gaps)
            for task in cohort(cfg.agent,cfg.dialogue,cfg.layers,cfg.steps)
            if not cfg.datasets or task[0] in cfg.datasets]
     if not tasks or (cfg.datasets and {task[0] for task in tasks} != set(cfg.datasets)):
@@ -442,6 +445,7 @@ def main():
     export(cfg.out/("turn-idle-oracle.csv" if cfg.oracle_only else "turn-idle-residency.csv"),rows)
     save(cfg.out/"manifest.json",dict(layers=cfg.layers,captured_step_cap=cfg.steps,
          seed=SEED,rows=len(rows),policies=cfg.policies,oracle_only=cfg.oracle_only,
+         gaps=cfg.gaps,
          agent=str(cfg.agent.resolve()),dialogue=str(cfg.dialogue.resolve()),code_sha=code_sha,
          groups={f"{d}-{f}-{g}":[n for n,_ in rows] for d,f,g,rows,*_ in tasks},
          dataset_digest={n:digest(cfg.agent/"cohort-v2"/f"{n}-requests.jsonl") for n in ("swe","bfcl")},
