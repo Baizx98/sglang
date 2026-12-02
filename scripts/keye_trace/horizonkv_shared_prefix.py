@@ -58,6 +58,20 @@ def group_cases(cohorts, split, smoke=False):
                 return
 
 
+def unrelated_documents(cohorts, split):
+    pools = defaultdict(list)
+    for (_, fold, _), records in cohorts.items():
+        if fold == split:
+            for row in records:
+                pools[row["document_sha256"]].append(row)
+    documents = [sorted(items, key=lambda r: r["rid"]) for _, items in sorted(pools.items())]
+    assert len(documents) >= BATCH and all(len(rows) == BATCH for rows in documents)
+    for i in range(len(documents)):
+        group = [documents[(i + j) % len(documents)][j] for j in range(BATCH)]
+        yield f"unrelated-{i:02}", group[0]["dataset"], split, max(
+            r["length_bucket_upper"] for r in group), group
+
+
 def map_ids(records):
     maps = []
     bases = np.cumsum([0] + [r["prompt_tokens"] + r["steps"] for r in records])
@@ -178,10 +192,15 @@ def main():
     parser.add_argument("--workers", type=int, default=24)
     parser.add_argument("--split", default="test")
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--unrelated-documents", action="store_true")
     cfg = parser.parse_args()
     source, out = cfg.source.resolve(), cfg.out.resolve()
     out.mkdir(exist_ok=True, parents=True)
-    cases = list(group_cases(read_inputs(source), cfg.split, cfg.smoke))
+    cohorts = read_inputs(source)
+    cases = list(unrelated_documents(cohorts, cfg.split) if cfg.unrelated_documents else
+                 group_cases(cohorts, cfg.split, cfg.smoke))
+    if cfg.smoke:
+        cases = cases[:1]
     manifest = [dict(unit=name, dataset=dataset, split=split, length_bucket=length,
                      request_ids=[r["rid"] for r in rs], case_ids=[r["case_id"] for r in rs],
                      input_hashes=[r["input_ids_sha256"] for r in rs])
@@ -197,6 +216,7 @@ def main():
         commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         cohorts=manifest, capacities=CAPACITIES, issues=ISSUES, layers=LAYERS,
         batch=BATCH, alignment_rows=64, smoke=cfg.smoke, rows=len(rows),
+        unrelated_documents=cfg.unrelated_documents,
         contract="Distinct actual prompts grouped by matching input prefix; synchronized replay "
                  "of recorded steps; physical aliases model established prefix-cache identity."))
     print(out, flush=True)
