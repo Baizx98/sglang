@@ -17,12 +17,12 @@ import triton.language as tl
 from horizonkv_activation_cache import digest, export, save
 from horizonkv_admission_gpu import GPU, K, move_rows
 from horizonkv_host_kernels import HostPointer
-from horizonkv_packed_row import ESCAPES, ESCAPE_START, ELEMENTS, HEADS, HEAD_DIM, encode, load_case, read_capture
+from horizonkv_packed_row import ESCAPES, ESCAPE_START, ELEMENTS, HEADS, HEAD_DIM, RAW_BYTES, encode, load_case, read_capture
 from horizonkv_shared_prefix import Retain
 from sglang.srt.layers.attention.keye_dsa_sm80 import KeyeDSAWorkspace, keye_dsa_paged_attention
 
 SEED = 20261202
-MODES = ("raw-vector", "raw-row", "row-packed")
+MODES = ("raw-vector", "raw-row", "row-packed", "row-packed-same-hbm")
 
 
 @triton.jit
@@ -77,8 +77,9 @@ def schedule(demand, query, topk, offsets, capacity, arena):
     resident = {}
     policy=Retain(int(offsets[-1]),capacity,"lfu4")
     out=[]
-    active=np.zeros(arena,dtype=bool)
     batch = len(offsets) - 1
+    active = np.zeros(capacity + K*batch, dtype=bool)
+    assert len(active) <= arena
     for t, (logical, q, selected) in enumerate(zip(demand, query, topk, strict=True)):
         requests=[ids+begin for ids,begin in zip(logical,offsets[:-1],strict=True)]
         ids=np.concatenate(requests).astype(np.int32)
@@ -130,9 +131,10 @@ class Runner:
                 if mode=="raw-vector":
                     move_rows[(triton.cdiv(n,8),)](self.k,self.v,k,v,s.src,s.dst,n,512,8)
                 else:
-                    source=self.row if mode=="row-packed" else self.raw
+                    packed = mode.startswith("row-packed")
+                    source = self.row if packed else self.raw
                     sparse_records[(n,)](source,self.offsets,self.table,s.src,s.dst,k,v,
-                                        mode=="row-packed",ELEMENTS,ESCAPES,ESCAPE_START,num_warps=4)
+                                        packed,ELEMENTS,ESCAPES,ESCAPE_START,num_warps=4)
             if verify:
                 slots=s.indices[s.indices>=0].long()
                 outputs.append((k[slots].clone(),v[slots].clone()))
@@ -145,10 +147,11 @@ class Runner:
         return outputs
 
 
-def verify_all(engine, steps):
+def verify_all(engine, steps, matched):
     reference=engine.run(steps,"raw-vector",True,True)
-    for mode in ("raw-row","row-packed"):
-        candidate=engine.run(steps,mode,True,True)
+    for mode in MODES[1:]:
+        plan = matched if mode == "row-packed-same-hbm" else steps
+        candidate=engine.run(plan,mode,True,True)
         for a,b in zip(reference,candidate,strict=True):
             if isinstance(a,tuple):
                 assert all(torch.equal(x.view(torch.int16),y.view(torch.int16)) for x,y in zip(a,b,strict=True))
@@ -158,14 +161,15 @@ def verify_all(engine, steps):
     return len(steps)
 
 
-def timings(engine, steps, cfg, random):
+def timings(engine, steps, matched, cfg, random):
     graphs={}
     for name in MODES:
+        plan = matched if name == "row-packed-same-hbm" else steps
         for attention in (False,True):
-            engine.run(steps,name,attention)
+            engine.run(plan,name,attention)
             graph=torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
-                engine.run(steps,name,attention)
+                engine.run(plan,name,attention)
             graphs[(name,attention)]=graph
     settings=list(graphs)
     for _ in range(3):
@@ -235,16 +239,27 @@ def main():
                 arena=(max(cfg.caps)+K)*len(records)
                 current_ids = (offsets[1:][None, :] - steps + np.arange(steps)[:, None]).ravel()
                 engine = Runner(np.concatenate([p[0] for p in cases]), tables[f"layer{layer:02}"], arena, current_ids)
+                directory_bytes = engine.offsets.nbytes + engine.table.nbytes
+                directory_rows = math.ceil(directory_bytes / RAW_BYTES)
                 for c in cfg.caps:
-                    plan=schedule(d,q,topk,offsets,c*len(records),arena)
-                    checked=verify_all(engine,plan)
-                    ids=np.concatenate([s.src.cpu().numpy() for s in plan])
-                    for mode,attn,repeat,us in timings(engine,plan,cfg,random):
-                        n=int(engine.sizes[ids].sum()) if mode=="row-packed" else len(ids)*2048
+                    capacity = c * len(records)
+                    assert directory_rows < capacity
+                    plan = schedule(d, q, topk, offsets, capacity, arena)
+                    matched = schedule(d, q, topk, offsets, capacity-directory_rows, arena)
+                    checked = verify_all(engine, plan, matched)
+                    ids = np.concatenate([s.src.cpu().numpy() for s in plan])
+                    matched_ids = np.concatenate([s.src.cpu().numpy() for s in matched])
+                    for mode, attn, repeat, us in timings(engine, plan, matched, cfg, random):
+                        equal_hbm = mode == "row-packed-same-hbm"
+                        packed = mode.startswith("row-packed")
+                        transferred = matched_ids if equal_hbm else ids
+                        n = int(engine.sizes[transferred].sum()) if packed else len(transferred)*RAW_BYTES
                         data.append(dict(unit=unit,datasets="+".join(sorted({r['dataset'] for r in records})),
                                          layer=layer,batch=len(records),capacity_per_request=c,
                                          steps=len(plan),verified_steps=checked,mode=mode,with_attention=attn,
-                                         repeat=repeat,logical_misses=len(ids),host_record_bytes=n,elapsed_us=us))
+                                         repeat=repeat,logical_misses=len(transferred),host_record_bytes=n,elapsed_us=us,
+                                         resident_rows=capacity-directory_rows if equal_hbm else capacity,
+                                         directory_bytes=directory_bytes if packed else 0))
                 del engine
                 gc.collect()
             print(unit,flush=True)
@@ -256,7 +271,8 @@ def main():
          rows=len(data),dims=dict(heads=HEADS,head_dim=HEAD_DIM),steps=steps,
          contract="Held-out real Keye BF16 payload and access addresses. P0. "
                   "Historical gather; native DSA gets the original Top-k order and local current KV. "
-                  "CPU creates LFU trajectories outside timing. Transfer + optional native DSA."))
+                  "CPU creates LFU trajectories outside timing. The matched HBM arm deducts the "
+                  "record directory and shared per-layer table from its resident rows."))
     print(cfg.out,flush=True)
 
 
