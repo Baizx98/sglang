@@ -9,6 +9,7 @@ cumulative kernel times, and nested spans must not be summed twice.
 from __future__ import annotations
 
 import atexit
+import hashlib
 import json
 import os
 import queue
@@ -332,6 +333,20 @@ class HostLayer:
                     self.hot_v[hot_rows] = stage_v[source]
         metadata = selection_metadata
         if metadata is not None:
+            emit({
+                "kind": "physical_batch",
+                "layer_id": layer_id,
+                **metadata,
+                "logical_selected": len(selected),
+                "physical_selected": len(set(selected)),
+                "miss_copies": len(miss_positions),
+                "staged_rows": flat.numel(),
+                "main_row_bytes": row_bytes,
+                "topk_by_request": {
+                    rid: hashlib.sha256(indices.contiguous().numpy().tobytes()).hexdigest()
+                    for rid, indices in zip(metadata["request_ids"], logical_indices, strict=True)
+                },
+            })
             previous = getattr(batch, "_horizon_previous_selected", {})
             previous_physical = getattr(batch, "_horizon_previous_physical", {})
             steps = metadata["decode_steps"] or [None] * slots.shape[0]
