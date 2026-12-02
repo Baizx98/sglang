@@ -35,10 +35,10 @@ def measure(q, keys, values, misses, scale):
         delta_bound = w[:, misses] * norm(v[misses], axis=1)
         available = w[:, ~misses] @ v[~misses]
         min_norm = np.maximum(0, norm(available, axis=1) - delta_bound.sum(axis=1))
-        for mode, scale in (("max-value", np.full(len(w), vmax)), ("relative", min_norm)):
-            normalized = np.divide(delta_bound, scale[:, None],
+        for mode, output_scale in (("max-value", np.full(len(w), vmax)), ("relative", min_norm)):
+            normalized = np.divide(delta_bound, output_scale[:, None],
                                    out=np.where(delta_bound > 0, np.inf, 0.0),
-                                   where=scale[:, None] > 0)
+                                   where=output_scale[:, None] > 0)
             order = np.argsort(normalized.max(axis=0))
             progression = normalized[:, order].cumsum(axis=1).max(axis=0)
             indices = np.flatnonzero(misses)[order]
