@@ -29,9 +29,8 @@ MODES = ("raw-vector", "raw-row", "row-packed", "row-packed-same-hbm")
 
 
 @triton.jit
-def sparse_records(Blob, Directory, Table, Src, Dst, OutK, OutV, PACKED:tl.constexpr,
-                   ROW:tl.constexpr, REM:tl.constexpr, SIDE:tl.constexpr):
-    idx = tl.program_id(0)
+def read_record(Blob, Directory, Table, Src, Dst, OutK, OutV, idx, PACKED:tl.constexpr,
+                ROW:tl.constexpr, REM:tl.constexpr, SIDE:tl.constexpr):
     source = tl.load(Src + idx)
     dest = tl.load(Dst + idx)
     t = tl.arange(0,16)[:,None]
@@ -59,6 +58,18 @@ def sparse_records(Blob, Directory, Table, Src, Dst, OutK, OutV, PACKED:tl.const
     value = words.to(tl.bfloat16, bitcast=True)
     tl.store(OutK + dest*512+e, value, e < 512)
     tl.store(OutV + dest*512+e-512, value, e >= 512)
+
+
+@triton.jit(do_not_specialize=["N"])
+def sparse_records(Blob, Directory, Table, Src, Dst, OutK, OutV, N,
+                   PACKED: tl.constexpr, ROW: tl.constexpr, REM: tl.constexpr,
+                   SIDE: tl.constexpr, BOUNDED: tl.constexpr):
+    start = tl.program_id(0)
+    if BOUNDED:
+        for idx in range(start, N, tl.num_programs(0)):
+            read_record(Blob, Directory, Table, Src, Dst, OutK, OutV, idx, PACKED, ROW, REM, SIDE)
+    else:
+        read_record(Blob, Directory, Table, Src, Dst, OutK, OutV, start, PACKED, ROW, REM, SIDE)
 
 
 def pinned(x, bf16=False):
@@ -123,7 +134,7 @@ def schedule(demand, query, topk, offsets, capacity, arena, predicted=None, scor
 
 
 class Runner:
-    def __init__(self, words, table, arena, current_ids, prefetch_mode=None):
+    def __init__(self, words, table, arena, current_ids, prefetch_mode=None, prefetch_ctas=0):
         data,offsets,sizes,_=encode(words,table)
         self.row=pinned(data)
         self.raw=pinned(words.view(np.uint8))
@@ -142,9 +153,10 @@ class Runner:
             tensor[arena:].copy_(payload.reshape(-1, HEADS, HEAD_DIM))
         self.workspace=KeyeDSAWorkspace()
         self.prefetch_mode = prefetch_mode
+        self.prefetch_ctas = prefetch_ctas
         self.prefetch_stream = torch.cuda.Stream() if prefetch_mode == "overlap" else None
 
-    def copy(self, src, dst, mode):
+    def copy(self, src, dst, mode, speculative=False):
         n = src.numel()
         if not n:
             return
@@ -154,8 +166,11 @@ class Runner:
         else:
             packed = mode.startswith("row-packed")
             source = self.row if packed else self.raw
-            sparse_records[(n,)](source, self.offsets, self.table, src, dst, k, v,
-                                packed, ELEMENTS, ESCAPES, ESCAPE_START, num_warps=4)
+            limit = self.prefetch_ctas if speculative else 0
+            ctas = min(n, limit) if limit else n
+            sparse_records[(ctas,)](source, self.offsets, self.table, src, dst, k, v, n,
+                                   packed, ELEMENTS, ESCAPES, ESCAPE_START,
+                                   limit > 0, num_warps=4)
 
     def run(self, steps, mode, attention, verify=False):
         outputs=[]
@@ -165,9 +180,9 @@ class Runner:
             if self.prefetch_stream is not None:
                 self.prefetch_stream.wait_stream(main)
                 with torch.cuda.stream(self.prefetch_stream):
-                    self.copy(s.prefetch_src, s.prefetch_dst, mode)
+                    self.copy(s.prefetch_src, s.prefetch_dst, mode, speculative=True)
             elif self.prefetch_mode == "serial":
-                self.copy(s.prefetch_src, s.prefetch_dst, mode)
+                self.copy(s.prefetch_src, s.prefetch_dst, mode, speculative=True)
             if self.prefetch_mode is not None and attention:
                 # Re-run only selection on actual target-layer scores. The
                 # captured logical order drives verification and dispatch.
@@ -263,12 +278,16 @@ def main():
     p.add_argument("--inner",type=int,default=5)
     p.add_argument("--prefetch-width", type=int, default=0)
     p.add_argument("--prefetch-mode", choices=("overlap", "serial"), default="overlap")
+    p.add_argument("--prefetch-ctas", type=int, default=0,
+                   help="Limit the copy launch grid for each row-based prefetch")
     p.add_argument("--units", nargs="+", help="Time only the named replay waves")
     p.add_argument("--single",action="store_true")
     p.add_argument("--smoke",action="store_true")
     cfg=p.parse_args()
     if not 0 <= cfg.prefetch_width < 3072:
         p.error("--prefetch-width must be between 0 and 3071 historical rows")
+    if cfg.prefetch_ctas < 0 or (cfg.prefetch_ctas and not cfg.prefetch_width):
+        p.error("--prefetch-ctas must be nonnegative and requires prefetch when positive")
     assert os.environ.get("CUDA_VISIBLE_DEVICES")==GPU and torch.cuda.device_count()==1
     torch.set_num_threads(2)
     random=np.random.default_rng(SEED)
@@ -304,7 +323,8 @@ def main():
                 arena = (max(cfg.caps) + K + cfg.prefetch_width) * len(records)
                 current_ids = (offsets[1:][None, :] - steps + np.arange(steps)[:, None]).ravel()
                 engine = Runner(np.concatenate([p[0] for p in cases]), tables[f"layer{layer:02}"],
-                                arena, current_ids, cfg.prefetch_mode if cfg.prefetch_width else None)
+                                arena, current_ids, cfg.prefetch_mode if cfg.prefetch_width else None,
+                                cfg.prefetch_ctas)
                 directory_bytes = engine.offsets.nbytes + engine.table.nbytes
                 directory_rows = math.ceil(directory_bytes / RAW_BYTES)
                 for c in cfg.caps:
@@ -350,6 +370,7 @@ def main():
          rows=len(data),dims=dict(heads=HEADS,head_dim=HEAD_DIM),steps=steps,
          prefetch_width=cfg.prefetch_width,
          prefetch_mode=cfg.prefetch_mode if cfg.prefetch_width else None,
+         prefetch_ctas=cfg.prefetch_ctas,
          tail_timing="Inside the final graph replay of each sample, excludes the first step.",
          contract="Held-out real Keye BF16 payload and access addresses. For nonzero prefetch, "
                   "a separate or common stream issues misses from same-state previous-layer predictions. "
