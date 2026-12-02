@@ -17,7 +17,10 @@ import triton.language as tl
 from horizonkv_activation_cache import digest, export, save
 from horizonkv_admission_gpu import GPU, K, move_rows
 from horizonkv_host_kernels import HostPointer
-from horizonkv_packed_row import ESCAPES, ESCAPE_START, ELEMENTS, HEADS, HEAD_DIM, RAW_BYTES, encode, load_case, read_capture
+from horizonkv_packed_row import (
+    ESCAPES, ESCAPE_START, ELEMENTS, HEADS, HEAD_DIM, RAW_BYTES,
+    encode, load_case, load_prediction, read_capture,
+)
 from horizonkv_shared_prefix import Retain
 from sglang.srt.layers.attention.keye_dsa_sm80 import KeyeDSAWorkspace, keye_dsa_paged_attention
 
@@ -71,24 +74,37 @@ class Step:
     dst: torch.Tensor
     indices: torch.Tensor
     query: torch.Tensor
+    prefetch_src: torch.Tensor
+    prefetch_dst: torch.Tensor
+    indexer_scores: torch.Tensor | None
+    consumed_prefetch: int
 
 
-def schedule(demand, query, topk, offsets, capacity, arena):
+def schedule(demand, query, topk, offsets, capacity, arena, predicted=None, scores=None):
     resident = {}
     policy=Retain(int(offsets[-1]),capacity,"lfu4")
     out=[]
     batch = len(offsets) - 1
-    active = np.zeros(capacity + K*batch, dtype=bool)
+    prefetch_width = len(predicted[0][0]) if predicted else 0
+    active = np.zeros(capacity + (K + prefetch_width)*batch, dtype=bool)
     assert len(active) <= arena
     for t, (logical, q, selected) in enumerate(zip(demand, query, topk, strict=True)):
         requests=[ids+begin for ids,begin in zip(logical,offsets[:-1],strict=True)]
         ids=np.concatenate(requests).astype(np.int32)
-        missing=np.setdiff1d(ids,policy.resident,assume_unique=True)
+        prefetch = np.empty(0, dtype=np.int32)
+        if predicted:
+            predicted_ids = np.concatenate([
+                token + base for token, base in zip(predicted[t], offsets[:-1], strict=True)
+            ]).astype(np.int32)
+            prefetch = np.setdiff1d(predicted_ids, policy.resident, assume_unique=True)
+        available = np.union1d(policy.resident, prefetch)
+        missing = np.setdiff1d(ids, available, assume_unique=True)
+        transferred = np.concatenate((prefetch, missing))
         active.fill(False)
         active[list(resident.values())]=True
-        free=np.flatnonzero(~active)[:len(missing)].astype(np.int32)
-        assert len(free)==len(missing)
-        lookup=resident | dict(zip(map(int,missing),map(int,free),strict=True))
+        free = np.flatnonzero(~active)[:len(transferred)].astype(np.int32)
+        assert len(free) == len(transferred)
+        lookup = resident | dict(zip(map(int, transferred), map(int, free), strict=True))
         current = offsets[1:] - len(demand) + t
         resident_current = dict(zip(map(int, current), range(arena + t*batch, arena + (t+1)*batch), strict=True))
         attention_slots = lookup | resident_current
@@ -98,12 +114,16 @@ def schedule(demand, query, topk, offsets, capacity, arena):
             mapped[i, valid] = [attention_slots[int(x)] for x in row[valid] + base]
         policy.commit(ids,t)
         resident={int(x):lookup[int(x)] for x in policy.resident}
-        out.append(Step(*(torch.as_tensor(x,device="cuda") for x in (missing,free,mapped,q))))
+        consumed = np.intersect1d(prefetch, ids, assume_unique=True).size
+        split = len(prefetch)
+        arrays = (missing, free[split:], mapped, q, prefetch, free[:split])
+        score = torch.as_tensor(scores[t], device="cuda") if scores is not None else None
+        out.append(Step(*(torch.as_tensor(x, device="cuda") for x in arrays), score, consumed))
     return out
 
 
 class Runner:
-    def __init__(self, words, table, arena, current_ids):
+    def __init__(self, words, table, arena, current_ids, prefetch=False):
         data,offsets,sizes,_=encode(words,table)
         self.row=pinned(data)
         self.raw=pinned(words.view(np.uint8))
@@ -121,20 +141,37 @@ class Runner:
             payload = torch.as_tensor(current, device="cuda").view(torch.bfloat16)
             tensor[arena:].copy_(payload.reshape(-1, HEADS, HEAD_DIM))
         self.workspace=KeyeDSAWorkspace()
+        self.prefetch_stream = torch.cuda.Stream() if prefetch else None
+
+    def copy(self, src, dst, mode):
+        n = src.numel()
+        if not n:
+            return
+        k, v = self.kv
+        if mode == "raw-vector":
+            move_rows[(triton.cdiv(n,8),)](self.k,self.v,k,v,src,dst,n,512,8)
+        else:
+            packed = mode.startswith("row-packed")
+            source = self.row if packed else self.raw
+            sparse_records[(n,)](source, self.offsets, self.table, src, dst, k, v,
+                                packed, ELEMENTS, ESCAPES, ESCAPE_START, num_warps=4)
 
     def run(self, steps, mode, attention, verify=False):
         outputs=[]
         k,v=self.kv
+        main = torch.cuda.current_stream()
         for s in steps:
-            n=s.src.numel()
-            if n:
-                if mode=="raw-vector":
-                    move_rows[(triton.cdiv(n,8),)](self.k,self.v,k,v,s.src,s.dst,n,512,8)
-                else:
-                    packed = mode.startswith("row-packed")
-                    source = self.row if packed else self.raw
-                    sparse_records[(n,)](source,self.offsets,self.table,s.src,s.dst,k,v,
-                                        packed,ELEMENTS,ESCAPES,ESCAPE_START,num_warps=4)
+            if self.prefetch_stream is not None:
+                self.prefetch_stream.wait_stream(main)
+                with torch.cuda.stream(self.prefetch_stream):
+                    self.copy(s.prefetch_src, s.prefetch_dst, mode)
+                if attention:
+                    # Re-run only selection on actual target-layer scores to
+                    # supply a measured overlap window. The captured logical
+                    # order drives verification and dispatch.
+                    torch.topk(s.indexer_scores, K, sorted=False)
+                main.wait_stream(self.prefetch_stream)
+            self.copy(s.src, s.dst, mode)
             if verify:
                 slots=s.indices[s.indices>=0].long()
                 outputs.append((k[slots].clone(),v[slots].clone()))
@@ -214,9 +251,12 @@ def main():
     p.add_argument("--caps",type=int,nargs="+",default=(2048,4096))
     p.add_argument("--repeats",type=int,default=9)
     p.add_argument("--inner",type=int,default=5)
+    p.add_argument("--prefetch-width", type=int, default=0)
     p.add_argument("--single",action="store_true")
     p.add_argument("--smoke",action="store_true")
     cfg=p.parse_args()
+    if not 0 <= cfg.prefetch_width < 3072:
+        p.error("--prefetch-width must be between 0 and 3071 historical rows")
     assert os.environ.get("CUDA_VISIBLE_DEVICES")==GPU and torch.cuda.device_count()==1
     torch.set_num_threads(2)
     random=np.random.default_rng(SEED)
@@ -236,30 +276,52 @@ def main():
                 q=[torch.stack(a) for a in zip(*(x[2] for x in cases),strict=True)]
                 d=list(zip(*(x[1] for x in cases),strict=True))
                 topk = list(zip(*(x[3] for x in cases), strict=True))
-                arena=(max(cfg.caps)+K)*len(records)
+                predicted, scores = None, None
+                if cfg.prefetch_width:
+                    frames = [
+                        load_prediction(cfg.capture, r, layer, steps, case[3], cfg.prefetch_width)
+                        for r, case in zip(records, cases, strict=True)
+                    ]
+                    predicted = list(zip(*(p[0] for p in frames), strict=True))
+                    scores = [torch.nn.utils.rnn.pad_sequence(a, batch_first=True, padding_value=-torch.inf)
+                              for a in zip(*(p[1] for p in frames), strict=True)]
+                arena = (max(cfg.caps) + K + cfg.prefetch_width) * len(records)
                 current_ids = (offsets[1:][None, :] - steps + np.arange(steps)[:, None]).ravel()
-                engine = Runner(np.concatenate([p[0] for p in cases]), tables[f"layer{layer:02}"], arena, current_ids)
+                engine = Runner(np.concatenate([p[0] for p in cases]), tables[f"layer{layer:02}"],
+                                arena, current_ids, cfg.prefetch_width > 0)
                 directory_bytes = engine.offsets.nbytes + engine.table.nbytes
                 directory_rows = math.ceil(directory_bytes / RAW_BYTES)
                 for c in cfg.caps:
                     capacity = c * len(records)
                     assert directory_rows < capacity
-                    plan = schedule(d, q, topk, offsets, capacity, arena)
-                    matched = schedule(d, q, topk, offsets, capacity-directory_rows, arena)
+                    plan = schedule(d, q, topk, offsets, capacity, arena, predicted, scores)
+                    matched = schedule(d, q, topk, offsets, capacity-directory_rows, arena,
+                                       predicted, scores)
                     checked = verify_all(engine, plan, matched)
                     ids = np.concatenate([s.src.cpu().numpy() for s in plan])
+                    predicted_ids = np.concatenate([s.prefetch_src.cpu().numpy() for s in plan])
                     matched_ids = np.concatenate([s.src.cpu().numpy() for s in matched])
+                    matched_predictions = np.concatenate([s.prefetch_src.cpu().numpy() for s in matched])
+                    pref_consumed = sum(s.consumed_prefetch for s in plan)
+                    matched_consumed = sum(s.consumed_prefetch for s in matched)
                     for mode, attn, repeat, us in timings(engine, plan, matched, cfg, random):
                         equal_hbm = mode == "row-packed-same-hbm"
                         packed = mode.startswith("row-packed")
                         transferred = matched_ids if equal_hbm else ids
+                        pref = matched_predictions if equal_hbm else predicted_ids
+                        used = matched_consumed if equal_hbm else pref_consumed
                         n = int(engine.sizes[transferred].sum()) if packed else len(transferred)*RAW_BYTES
+                        prefetch_bytes = int(engine.sizes[pref].sum()) if packed else len(pref)*RAW_BYTES
                         data.append(dict(unit=unit,datasets="+".join(sorted({r['dataset'] for r in records})),
                                          layer=layer,batch=len(records),capacity_per_request=c,
                                          steps=len(plan),verified_steps=checked,mode=mode,with_attention=attn,
-                                         repeat=repeat,logical_misses=len(transferred),host_record_bytes=n,elapsed_us=us,
+                                         repeat=repeat,logical_misses=len(transferred),
+                                         host_record_bytes=n+prefetch_bytes,elapsed_us=us,
                                          resident_rows=capacity-directory_rows if equal_hbm else capacity,
-                                         directory_bytes=directory_bytes if packed else 0))
+                                         directory_bytes=directory_bytes if packed else 0,
+                                         prefetch_width=cfg.prefetch_width, demand_bytes=n,
+                                         prefetch_bytes=prefetch_bytes,
+                                         prefetch_misses=len(pref), prefetch_used=used))
                 del engine
                 gc.collect()
             print(unit,flush=True)
@@ -269,7 +331,11 @@ def main():
          capture_sha256=digest(cfg.capture/"selection.json"),table_sha256=digest(cfg.tables),
          commit=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip(),
          rows=len(data),dims=dict(heads=HEADS,head_dim=HEAD_DIM),steps=steps,
-         contract="Held-out real Keye BF16 payload and access addresses. P0. "
+         prefetch_width=cfg.prefetch_width,
+         contract="Held-out real Keye BF16 payload and access addresses. For nonzero prefetch, "
+                  "a second stream issues misses from same-state previous-layer predictions. "
+                  "With attention, the main stream reruns Top-k on the captured exact scores, "
+                  "which supplies a selection-only overlap window. "
                   "Historical gather; native DSA gets the original Top-k order and local current KV. "
                   "CPU creates LFU trajectories outside timing. The matched HBM arm deducts the "
                   "record directory and shared per-layer table from its resident rows."))

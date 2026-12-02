@@ -60,6 +60,31 @@ def load_case(root, row, layer, steps):
     return words, demand, query, topk
 
 
+def load_prediction(root, row, layer, steps, native, width):
+    import torch
+
+    files = list((root / "lookahead").glob(
+        f"chunk_*_{row['rid']}_target_layer_{layer:02d}_steps_*.pt"
+    ))
+    assert len(files) == 1, (row["rid"], layer)
+    trace = torch.load(files[0], weights_only=True, map_location="cpu", mmap=True)
+    assert trace["request_id"] == row["rid"] and trace["target_layer_id"] == layer
+    assert trace["source_layer_id"] == layer - 1 and trace["decode_step_ids"] == list(range(steps))
+    assert trace["self_token_forced"] and trace["canonical_historical_k_cache"]
+    np.testing.assert_array_equal(trace["exact_indices"].numpy(), np.stack(native))
+    current = row["prompt_tokens"] + np.arange(steps)
+    np.testing.assert_array_equal(trace["valid_counts"].numpy(), current + 1)
+    topm = trace["lookahead_indices"].numpy()
+    assert topm.shape[1] > width and np.array_equal(topm[:, 0], current)
+    predicted = topm[:, 1:width+1]
+    assert np.all((predicted >= 0) & (predicted < current[:, None]))
+    assert all(len(np.unique(p)) == width for p in predicted)
+    scores = trace["exact_scores"].clone()
+    for i, pos in enumerate(current):
+        scores[i, pos+1:] = -torch.inf
+    return predicted, scores
+
+
 def histograms(words):
     e = (words >> np.uint16(7)) & np.uint16(255)
     return np.array([np.bincount(e[:, h*HEAD_DIM:(h+1)*HEAD_DIM].ravel(), minlength=256)
