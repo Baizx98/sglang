@@ -6,6 +6,7 @@ from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
 from hashlib import sha256
 import json
+from math import exp2
 from pathlib import Path
 import subprocess
 
@@ -21,7 +22,8 @@ MINIMUM = 1024
 MAXIMUM = 6144
 QUOTAS = np.arange(MINIMUM, MAXIMUM + QUANTUM, QUANTUM)
 HISTORY = 8
-MODES = ("equal-lru", "equal-lfu4", "equal-guard", "pooled-lfu4", "pooled-guard",
+MODES = ("equal-lru", "equal-lfu4", "equal-guard", "equal-guard16", "pooled-lfu4",
+         "pooled-guard", "pooled-guard16",
          "recent-utility", "full-call-oracle")
 
 
@@ -54,11 +56,12 @@ class Cache:
         self.repeated[demand] = self.last[demand] >= 0
         self.last[demand] = step
         self.position[demand] = step * 32768 + np.arange(len(demand), dtype=np.int32)
-        scale = 2 ** (step / 4)
+        guard = self.kind.startswith("guard")
+        scale = exp2(step / (16 if self.kind == "guard16" else 4))
         self.heat[demand] += scale
         self.resident[demand] = True
         pool = np.flatnonzero(self.resident)
-        if self.kind == "guard":
+        if guard:
             self.hint[self.previous_prediction] = 0.0
             if len(prediction):
                 self.hint[prediction] = 2.0 - np.arange(len(prediction)) / len(prediction)
@@ -70,7 +73,7 @@ class Cache:
             order = np.argsort(self.position[pool], kind="stable")
         else:
             score = self.heat[pool]
-            if self.kind == "guard":
+            if guard:
                 protected = self.repeated[pool] & (step - self.last[pool] <= 2) & (score >= 1.5 * scale)
                 score = score + self.hint[pool] * scale
                 order = np.lexsort((pool, self.position[pool], score, protected))

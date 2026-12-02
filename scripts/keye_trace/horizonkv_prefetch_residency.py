@@ -3,6 +3,7 @@
 import argparse
 from concurrent.futures import ProcessPoolExecutor
 import json
+from math import exp2
 from pathlib import Path
 import subprocess
 
@@ -15,7 +16,7 @@ from horizonkv_session_budget import (
     COUNTERS, LAYERS, SEED, Cache, agent_frames, chat_frames, interleave, wave_jobs,
 )
 
-BASELINES = ("lfu4", "guard", "lru")
+BASELINES = ("lfu4", "guard", "guard16", "lru")
 EXPERIMENTS = ("union-lfu4", "debt-25", "debt-50", "debt-100", "guard-debt",
                "guard-uncovered", "guard-uncovered-debt")
 WEIGHTS = {"debt-25": .25, "debt-50": .5, "debt-100": 1.0,
@@ -36,7 +37,7 @@ class SpeculativeCache(Cache):
         self.repeated[demand] = self.last[demand] >= 0
         self.last[demand] = step
         self.position[demand] = step * 32768 + np.arange(len(demand), dtype=np.int32)
-        scale = 2 ** (step / 4)
+        scale = exp2(step / 4)
         self.heat[demand] += scale
         self.resident[demand] = True
         speculation = np.setdiff1d(full_prediction[:issue], demand, assume_unique=True)
