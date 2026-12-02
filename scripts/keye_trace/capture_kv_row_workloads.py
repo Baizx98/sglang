@@ -92,7 +92,28 @@ def freeze(out, agent, chat):
     return rows
 
 
-def capture(out, rows, steps, port, solo):
+def freeze_paired(out, source):
+    selection = json.loads((source / "selection.json").read_text())
+    frozen = source / "requests.jsonl"
+    assert digest(frozen) == selection["requests_sha256"]
+    tails = {}
+    for row in jsonl(frozen):
+        assert hash_ids(row["input_ids"]) == row["input_sha256"]
+        if row["split"] == "test":
+            key = (row["dataset"], row["session"])
+            if key not in tails or tails[key]["turn"] < row["turn"]:
+                tails[key] = row
+    rows = list(tails.values())
+    path = out / "requests.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    selection.update(requests_sha256=digest(path), paired_inputs_sha256=digest(frozen),
+                     requests=[{k: v for k, v in row.items() if k != "input_ids"}
+                               for row in rows])
+    save(out / "selection.json", selection)
+    return rows
+
+
+def capture(out, rows, steps, port, solo, capture_lookahead=False):
     gpus = GPUS[:1] if solo else GPUS
     devices = inventory(gpus, require_idle=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("KEYE_", "SGLANG_"))}
@@ -102,6 +123,11 @@ def capture(out, rows, steps, port, solo):
                 KEYE_LAYER_REPLAY_LAYERS=",".join(map(str, LAYERS)), KEYE_LAYER_REPLAY_STEPS=str(steps),
                 SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION="false",
                 OPENBLAS_NUM_THREADS="4", OMP_NUM_THREADS="4")
+    if capture_lookahead:
+        opts.update(KEYE_LOOKAHEAD_TRACE_DIR=str(out / "lookahead"),
+                    KEYE_LOOKAHEAD_RID_PREFIX="replay__kvrows__",
+                    KEYE_LOOKAHEAD_DECODE_STEPS=str(steps),
+                    KEYE_LOOKAHEAD_MAX_K="3072")
     env.update(opts)
     command = [sys.executable, "-m", "sglang.launch_server", "--model-path",
                "/Tan/model/Keye-VL-2.0-30B-A3B", "--attention-backend", "keye_sa",
@@ -142,6 +168,9 @@ def capture(out, rows, steps, port, solo):
                 assert Path(str(prefix)+"history.pt").is_file()
                 for t in range(steps):
                     assert Path(str(prefix)+f"batchstep{t:03d}.pt").is_file()
+                if capture_lookahead:
+                    traces = list((out / "lookahead").glob(f"chunk_*_{r['rid']}_target_layer_{layer:02d}_steps_*.pt"))
+                    assert len(traces) == 1, (r["rid"], layer)
             save(out / "progress.json", dict(complete=i+1,total=len(rows),last_request=r["rid"]))
             print(i+1, len(rows), r["dataset"], r["prompt_tokens"], flush=True)
     finally:
@@ -152,23 +181,35 @@ def capture(out, rows, steps, port, solo):
             except subprocess.TimeoutExpired:
                 os.killpg(proc.pid,signal.SIGKILL)
                 proc.wait()
-    save(out / "capture-complete.json", dict(requests=len(rows), steps=steps,layers=LAYERS))
+    save(out / "capture-complete.json", dict(requests=len(rows), steps=steps, layers=LAYERS,
+        capture_lookahead=capture_lookahead))
 
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--agent",type=Path,required=True)
-    p.add_argument("--chat",type=Path,required=True)
+    p.add_argument("--agent", type=Path)
+    p.add_argument("--chat", type=Path)
+    p.add_argument("--paired-inputs", type=Path,
+                   help="Capture exact and predicted selections on each held-out session's latest frozen prompt")
     p.add_argument("--out",type=Path,required=True)
     p.add_argument("--steps",type=int,default=16)
     p.add_argument("--port",type=int,default=31402)
     p.add_argument("--solo-a6000", action="store_true",
                    help="Collect inputs with CPU weight offload, without a second GPU")
     cfg=p.parse_args()
+    if cfg.paired_inputs and (cfg.agent or cfg.chat):
+        p.error("--paired-inputs reuses the frozen inputs and cannot be combined with --agent or --chat")
+    if not cfg.paired_inputs and not (cfg.agent and cfg.chat):
+        p.error("provide --agent and --chat, or --paired-inputs")
+    if cfg.paired_inputs and not cfg.solo_a6000:
+        p.error("paired same-state traces currently use --solo-a6000")
     out=cfg.out.resolve()
     out.mkdir(parents=True,exist_ok=True)
-    rows=freeze(out,cfg.agent.resolve(),cfg.chat.resolve())
-    capture(out,rows,cfg.steps,cfg.port,cfg.solo_a6000)
+    if cfg.paired_inputs:
+        rows = freeze_paired(out, cfg.paired_inputs.resolve())
+    else:
+        rows = freeze(out, cfg.agent.resolve(), cfg.chat.resolve())
+    capture(out, rows, cfg.steps, cfg.port, cfg.solo_a6000, bool(cfg.paired_inputs))
 
 
 if __name__=="__main__":
