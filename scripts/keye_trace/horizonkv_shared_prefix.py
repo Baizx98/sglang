@@ -156,15 +156,19 @@ def worker(task):
          for rows in zip(*(p[1] for p in packs), strict=True)]
     assert all(len(np.unique(ids)) == len(ids) for ids in d)
     assert all(len(np.unique(ids)) == len(ids) for group in p for ids in group)
+    working_set = np.unique(np.concatenate(d))
+    working_counts = dict(logical_distinct_rows=len(working_set),
+                          canonical_distinct_rows=len(np.unique(aliases[working_set])))
     rows = []
     for cap in CAPACITIES:
         for issue in ISSUES:
             for replacement in ("lru", "lfu4"):
                 for scope in ("private", "shared"):
                     rows.extend(simulate(d, p, aliases, cap * BATCH, replacement, issue, scope))
-    return [dict(unit=name, dataset=dataset, split=fold, length_bucket=length,
-                 layer=layer, common_prompt_tokens=all_common, dedup_prompt_rows=saved_rows,
-                 min_prompt_tokens=min(r["prompt_tokens"] for r in records)) | r for r in rows]
+    info = dict(unit=name, dataset=dataset, split=fold, length_bucket=length,
+                layer=layer, common_prompt_tokens=all_common, dedup_prompt_rows=saved_rows,
+                min_prompt_tokens=min(r["prompt_tokens"] for r in records))
+    return [info | working_counts | r for r in rows]
 
 
 def main():
