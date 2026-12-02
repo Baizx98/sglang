@@ -1,0 +1,170 @@
+"""Freeze Agent and tool-free dialogue inputs and capture exact Keye Main KV."""
+import argparse
+from collections import defaultdict
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+from urllib.request import urlopen
+
+from horizonkv_activation_cache import digest, jsonl, save
+from horizonkv_predictive_runtime import inventory, post
+from run_horizonkv_shared_prefix_live import GPUS
+
+SEED = 20261202
+LAYERS = (1, 12, 24, 36, 47)
+
+
+def hash_ids(ids):
+    return hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode()).hexdigest()
+
+
+def agent_inputs(root):
+    inputs = []
+    for data, maximum in (("swe", 4), ("bfcl", 2)):
+        groups = defaultdict(list)
+        for r in jsonl(root / "cohort-v2" / f"{data}-requests.jsonl"):
+            if 3072 <= r["prompt_tokens"] <= 32768:
+                groups[r["session_id"]].append(r)
+        groups = {k: vals for k, vals in groups.items() if len(vals) >= 2}
+        names = sorted(groups, key=lambda s: hashlib.sha256(f"{SEED}:{s}".encode()).digest())
+        assert len(names) >= maximum
+        for i, group in enumerate(names[:maximum]):
+            ordered = sorted(groups[group], key=lambda r: r["turn"])
+            for r in (ordered[0], ordered[-1]):
+                inputs.append(dict(dataset="SWE-bench Verified" if data == "swe" else "BFCL",
+                    split="calibration" if i == 0 else "test", session=group, turn=r["turn"],
+                    source_rid=r["rid"], input_ids=r["input_ids"]))
+    return inputs
+
+
+def chat_inputs(root):
+    import pyarrow.parquet as pq
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained("/Tan/model/Keye-VL-2.0-30B-A3B", trust_remote_code=True)
+    found = []
+    for f in sorted(root.glob("*.parquet")):
+        parquet = pq.ParquetFile(f)
+        for batch in parquet.iter_batches(batch_size=256, columns=["conversation_id", "conversation", "language"]):
+            for row in batch.to_pylist():
+                messages = row["conversation"]
+                if (row["language"] != "English" or len(messages) < 6
+                        or any(m["role"] not in ("user", "assistant") for m in messages)):
+                    continue
+                if sum(len(m["content"]) for m in messages) < 14000:
+                    continue
+                eligible = []
+                for i, m in enumerate(messages):
+                    if i >= 2 and m["role"] == "user":
+                        prompt = tok.apply_chat_template(messages[:i+1], tokenize=False,
+                                                         add_generation_prompt=True)
+                        ids = tok.encode(prompt, add_special_tokens=False)
+                        if 3072 <= len(ids) <= 32768:
+                            eligible.append((i // 2, ids))
+                if len(eligible) < 2:
+                    continue
+                session = row["conversation_id"]
+                for t, ids in (eligible[0], eligible[-1]):
+                    found.append(dict(dataset="LMSYS-Chat-1M", split="calibration" if len(found)<2 else "test",
+                                      session=session, turn=t, source_rid=f"{session}:{t}", input_ids=ids))
+                if len(found) >= 8:
+                    # Keep both turns of the first conversation in calibration.
+                    return found
+    raise ValueError("Insufficient multi-turn chat dialogues")
+
+
+def freeze(out, agent, chat):
+    rows = agent_inputs(agent) + chat_inputs(chat)
+    for i, r in enumerate(rows):
+        r.update(rid=f"replay__kvrows__{i:03d}", input_sha256=hash_ids(r["input_ids"]),
+                 prompt_tokens=len(r["input_ids"]))
+    assert len({r["input_sha256"] for r in rows}) == len(rows)
+    path = out / "requests.jsonl"
+    path.write_text("".join(json.dumps(x) + "\n" for x in rows))
+    save(out / "selection.json", dict(seed=SEED, source_agent=str(agent), source_chat=str(chat),
+          requests_sha256=digest(path), layers=LAYERS, requests=[
+              {k:v for k,v in r.items() if k != "input_ids"} for r in rows]))
+    return rows
+
+
+def capture(out, rows, steps, port):
+    devices = inventory(GPUS, require_idle=True)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("KEYE_", "SGLANG_"))}
+    opts = dict(CUDA_VISIBLE_DEVICES=",".join(GPUS),
+                KEYE_SM80_DSA="1", KEYE_SM80_EXACT_TOPK="1", KEYE_SM80_PREFILL_SCORE_CHUNK="64",
+                KEYE_LAYER_REPLAY_DIR=str(out / "fixtures"),
+                KEYE_LAYER_REPLAY_LAYERS=",".join(map(str, LAYERS)), KEYE_LAYER_REPLAY_STEPS=str(steps),
+                SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION="false",
+                OPENBLAS_NUM_THREADS="4", OMP_NUM_THREADS="4")
+    env.update(opts)
+    command = [sys.executable, "-m", "sglang.launch_server", "--model-path",
+               "/Tan/model/Keye-VL-2.0-30B-A3B", "--attention-backend", "keye_sa",
+               "--trust-remote-code", "--host", "127.0.0.1", "--port", str(port),
+               "--pp-size", "2", "--tp-size", "1", "--max-running-requests", "1",
+               "--context-length", "33792", "--max-total-tokens", "35072",
+               "--chunked-prefill-size", "4096", "--mem-fraction-static", ".90",
+               "--disable-cuda-graph", "--disable-custom-all-reduce", "--disable-radix-cache",
+               "--disable-overlap-schedule", "--dtype", "bfloat16",
+               "--random-seed", str(SEED), "--skip-server-warmup"]
+    save(out / "launch.json", dict(devices=devices, cmd=command, env=opts, input_sha256=digest(out/"requests.jsonl"),
+         commit=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip(),
+         steps=steps, contract="Exact BF16 natively selected Decode on real prompts. Capture only."))
+    with (out / "server.log").open("x") as f:
+        proc = subprocess.Popen(command, env=env, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
+    url = f"http://127.0.0.1:{port}"
+    try:
+        for _ in range(350):
+            if proc.poll() is not None:
+                raise RuntimeError(f"Keye model stopped: {proc.returncode}")
+            try:
+                with urlopen(url + "/health", timeout=2):
+                    break
+            except OSError:
+                time.sleep(2)
+        else:
+            raise TimeoutError("Keye model startup")
+        for i, r in enumerate(rows):
+            post(url + "/flush_cache?timeout=30", {})
+            ans = post(url + "/generate", dict(input_ids=r["input_ids"], rid=r["rid"],
+                       sampling_params=dict(temperature=0, max_new_tokens=steps+1, ignore_eos=True)))
+            assert len(ans["output_ids"]) == steps + 1
+            for layer in LAYERS:
+                rank = int(layer >= 24)
+                prefix = out / "fixtures" / f"{r['rid']}_layer{layer:02d}_rank{rank:02d}_"
+                assert Path(str(prefix)+"history.pt").is_file()
+                for t in range(steps):
+                    assert Path(str(prefix)+f"batchstep{t:03d}.pt").is_file()
+            save(out / "progress.json", dict(complete=i+1,total=len(rows),last_request=r["rid"]))
+            print(i+1, len(rows), r["dataset"], r["prompt_tokens"], flush=True)
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid,signal.SIGTERM)
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid,signal.SIGKILL)
+                proc.wait()
+    save(out / "capture-complete.json", dict(requests=len(rows), steps=steps,layers=LAYERS))
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--agent",type=Path,required=True)
+    p.add_argument("--chat",type=Path,required=True)
+    p.add_argument("--out",type=Path,required=True)
+    p.add_argument("--steps",type=int,default=16)
+    p.add_argument("--port",type=int,default=31402)
+    cfg=p.parse_args()
+    out=cfg.out.resolve()
+    out.mkdir(parents=True,exist_ok=True)
+    rows=freeze(out,cfg.agent.resolve(),cfg.chat.resolve())
+    capture(out,rows,cfg.steps,cfg.port)
+
+
+if __name__=="__main__":
+    main()
