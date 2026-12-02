@@ -90,7 +90,8 @@ def launch(root, mode, cfg, waves):
         else:
             raise TimeoutError(f"Keye server {mode} did not become ready")
         for wave in waves:
-            post(url + "/flush_cache", {})
+            # PP can retire the batch after the last response reaches HTTP.
+            post(url + "/flush_cache?timeout=30", {})
             rs = wave["requests"]
             prefix = wave["aligned_prefix"]
             if prefix:
