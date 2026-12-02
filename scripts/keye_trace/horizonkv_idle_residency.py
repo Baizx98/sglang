@@ -20,7 +20,9 @@ POLICIES = ("lru", "lfu4", "guard4", "guard16", "lease256", "ready256", "lease51
             "lease256-charged", "turn-lru", "turn-guard", "turn-early", "turn-guard-charged",
             "turn-early-expire", "turn-early-expire-lru", "turn-early-expire-charged",
             "bitmap-expire", "priced-lru", "priced-guard", "priced-ready", "priced-uncovered",
-            "priced-lru-start", "priced-guard-start", "priced-guard-start-high", "priced-guard-ready")
+            "priced-lru-start", "priced-guard-start", "priced-guard-start-high", "priced-guard-ready",
+            "feedback-lru", "feedback-guard", "feedback-guard-flat",
+            "admit-lru", "admit-guard")
 EMPTY = np.empty(0, dtype=np.int32)
 ORACLE = None
 
@@ -86,6 +88,77 @@ class EarlyReturnHistory:
         warm_idle = idle & (waiting<=64) & (repeated_now|repeated_earlier)
         cold_active = ~idle & (local_step[owners]<3) & repeated_earlier & ((current & mask)==0)
         return warm_idle, cold_active, waiting
+
+
+class RetentionFeedback:
+    """Bounded sample of swaps, settled by the first observed transfer use."""
+
+    def __init__(self, slots=512, horizon=16, shared=False):
+        self.ids = np.full((slots, 2), -1, dtype=np.int32)
+        self.deadline = np.full(slots, -1, dtype=np.int32)
+        self.group = np.zeros(slots, dtype=np.uint8)
+        self.credit = np.zeros(2, dtype=np.float32)
+        self.horizon = horizon
+        self.shared = shared
+        self.rng = np.random.default_rng(SEED)
+        self.added = 0
+        self.expired = 0
+        self.wins = np.zeros(2, dtype=np.int64)
+        self.losses = np.zeros(2, dtype=np.int64)
+        self.ties = 0
+
+    @property
+    def budget_bytes(self):
+        return self.ids.nbytes + self.deadline.nbytes + self.group.nbytes + self.credit.nbytes + 64
+
+    def invalidate(self, start, stop):
+        # Rows at the same logical position can now identify different KV.
+        self.ids[(self.ids >= start) & (self.ids < stop)] = -1
+
+    def observe(self, tick, prefetch, demand):
+        active = (self.deadline >= tick) & np.any(self.ids >= 0, axis=1)
+        self.expired += np.count_nonzero((self.deadline >= 0) & ~active)
+        self.deadline[~active] = -1
+        slots = np.flatnonzero(active)
+        if not len(slots):
+            return
+        ids = self.ids[slots]
+        prefetched = np.isin(ids, prefetch)
+        demanded = np.isin(ids, demand)
+        # An exposed demand carries one extra unit of cost in this pilot.
+        cost = (prefetched | demanded).astype(np.int8) + (demanded & ~prefetched)
+        settled = np.any(cost, axis=1)
+        delta = cost[settled, 0] - cost[settled, 1]
+        groups = self.group[slots[settled]]
+        self.deadline[slots[settled]] = -1
+        self.ties += np.count_nonzero(delta == 0)
+        for group in range(1 if self.shared else 2):
+            updates = delta[groups == group]
+            if len(updates):
+                self.wins[group] += np.count_nonzero(updates > 0)
+                self.losses[group] += np.count_nonzero(updates < 0)
+                self.credit[group] = .75*self.credit[group] + .25*updates.mean()/2
+
+    def remember(self, tick, promoted, displaced, starting):
+        free = np.flatnonzero(self.deadline < 0)
+        # Keep room for observations initiated at later ticks.
+        n = min(len(promoted), len(free), len(self.deadline)//self.horizon)
+        if n:
+            sample = self.rng.choice(len(promoted), n, replace=False)
+            slots = free[:n]
+            self.ids[slots, 0] = promoted[sample]
+            self.ids[slots, 1] = displaced[sample]
+            self.group[slots] = 0 if self.shared else starting[sample]
+            self.deadline[slots] = tick + self.horizon
+            self.added += n
+
+    def summary(self):
+        return dict(feedback_pairs=self.added, feedback_ties=int(self.ties),
+                    feedback_expired=int(self.expired),
+                    feedback_idle_wins=int(self.wins[0]), feedback_idle_losses=int(self.losses[0]),
+                    feedback_start_wins=int(self.wins[1]), feedback_start_losses=int(self.losses[1]),
+                    feedback_idle_credit=float(self.credit[0]),
+                    feedback_start_credit=float(self.credit[1]))
 
 
 def cohort(agent, dialogue, layers, max_steps):
@@ -198,7 +271,13 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None):
     across_calls=policy.startswith("turn-")
     early_policy=policy.startswith("turn-early")
     expiring=policy.startswith("turn-early-expire")
-    price=policy.startswith("priced-")
+    adaptive=policy.startswith("feedback-")
+    admit=policy.startswith("admit-")
+    price=policy.startswith("priced-") or adaptive
+    guard="guard" in policy
+    feedback=RetentionFeedback(shared=policy.endswith("-flat")) if adaptive else None
+    pref_last=np.full(n,-2,dtype=np.int32) if admit else None
+    pref_repeat=np.zeros(n,dtype=bool) if admit else None
     bitmap=EarlyReturnHistory(sizes) if (price or policy=="bitmap-expire") else None
     budget_meta=0
     if policy=="lease256-charged":
@@ -207,6 +286,10 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None):
         budget_meta=3*n
     elif bitmap is not None:
         budget_meta=bitmap.budget_bytes
+    if feedback is not None:
+        budget_meta+=feedback.budget_bytes
+    if admit:
+        budget_meta+=pref_last.nbytes+pref_repeat.nbytes
     charge=(budget_meta+2047)//2048
     half=16 if policy=="guard16" else 4
     p95=[]
@@ -214,12 +297,19 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None):
         t=event.step
         hints[prior_hints]=0
         current_hints=[]
+        observed_prefetch=[]
+        observed_demand=[]
         for i,prefix in event.start:
             if bitmap is not None:
                 wait = t-dormant_since[i] if dormant_since[i]>=0 else None
                 bitmap.begin(i, prefix, wait)
             a,b=offsets[i:i+2]
             k=slice(a+prefix,b)
+            if feedback is not None:
+                feedback.invalidate(a+prefix,b)
+            if admit:
+                pref_last[k]=-2
+                pref_repeat[k]=False
             resident[k]=False
             real_last[k]=-1
             heat[k]=0
@@ -242,6 +332,9 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None):
                 bitmap.touch(i, early)
             d=d+offsets[i]
             wanted=p[:issue]+offsets[i]
+            if feedback is not None:
+                observed_prefetch.append(wanted)
+                observed_demand.append(d)
             if len(p):
                 all_predictions=p+offsets[i]
                 hints[all_predictions]=2-np.arange(len(p),dtype=np.float32)/len(p)
@@ -274,6 +367,14 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None):
                     last_early[first]=now
             count[d]+=1
             resident[d]=True
+            if admit:
+                # Consecutive issued-list appearances can save another
+                # transfer even when neither has been consumed by Attention.
+                pref_repeat[wanted]=pref_last[wanted]==t-1
+                pref_last[wanted]=t
+                resident[wanted[pref_repeat[wanted]]]=True
+        if feedback is not None:
+            feedback.observe(t,np.concatenate(observed_prefetch),np.concatenate(observed_demand))
         p95.append(phase0)
         prior_hints=np.concatenate(current_hints) if current_hints else EMPTY
         for i, old_prompt in event.end:
@@ -321,9 +422,9 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None):
                     if policy=="bitmap-expire":
                         held=waiting|starting
                     else:
-                        if audit is not None:
+                        if audit is not None or feedback is not None:
                             base_order = (np.lexsort((pool,real_last[pool],value,protected))
-                                          if policy.startswith("priced-guard")
+                                          if guard
                                           else np.lexsort((pool,real_last[pool])))
                         ready=np.isin(owners,list(event.ready))
                         if policy in ("priced-ready","priced-guard-ready"):
@@ -335,22 +436,42 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None):
                         estimated=bitmap.wait[owners]
                         delay=np.where(ready,0,np.abs(elapsed-estimated))
                         floor=1.0 if policy.endswith("-high") else .5
-                        bonus=np.where(starting,floor,np.where(waiting,.5/(1+delay),0))
-                        if policy.startswith("priced-guard"):
+                        idle_floor=.5
+                        if feedback is not None:
+                            # Retain a small nonzero score so later swaps can
+                            # report again after a workload phase change.
+                            idle_floor*=max(.125,1+2*feedback.credit[0])
+                            group=0 if feedback.shared else 1
+                            floor*=max(.125,1+2*feedback.credit[group])
+                        bonus=np.where(starting,floor,np.where(waiting,idle_floor/(1+delay),0))
+                        if guard:
                             value=np.maximum(value,bonus)
                         else:
                             protected=age==0
                             value=np.maximum(1.0/(age+1),bonus)
+                if admit:
+                    recent=t-pref_last[pool]
+                    pref_value=np.where(pref_repeat[pool] & (recent<=2),1/(1+recent),0)
+                    if guard:
+                        value=np.maximum(value,.35*pref_value)
+                    else:
+                        protected=age==0
+                        value=np.maximum(1.0/(1+age),.2*pref_value)
                 # Lease priority remains below the active true-reuse protection.
                 order=np.lexsort((pool,real_last[pool],value,held,protected))
-                if price and audit is not None:
+                if price and (audit is not None or feedback is not None):
                     selected = pool[order[excess:]]
                     original = pool[base_order[excess:]]
                     promoted = np.setdiff1d(selected, original, assume_unique=True)
                     displaced = np.setdiff1d(original, selected, assume_unique=True)
-                    if len(promoted):
+                    if len(promoted) and audit is not None:
                         audit(t, promoted, displaced, dormant_since[owner[promoted]]>=0,
                               dormant_since[owner[displaced]]>=0)
+                    if len(promoted) and feedback is not None:
+                        # Pair the two rank boundaries from the same pool.
+                        up=selected[np.isin(selected,promoted)][::-1]
+                        down=original[np.isin(original,displaced)]
+                        feedback.remember(t,up,down,dormant_since[owner[up]]<0)
             killed=pool[order[:excess]]
             resident[killed]=False
             discarded[killed]=True
@@ -358,7 +479,10 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None):
     assert counters[0]==counters[1]+counters[2]+counters[4]
     names=("requests","start_hits","demand_loads","prefetch_loads","prefetch_used","repeated_loads",
            "reload_after_eviction","first4_requests","first4_h2d","first4_demand","after4_h2d","evictions")
-    return dict(zip(names,map(int,counters),strict=True)), float(np.quantile(p95,.95)), charge
+    stats=dict(zip(names,map(int,counters),strict=True))
+    if feedback is not None:
+        stats.update(feedback.summary())
+    return stats, float(np.quantile(p95,.95)), charge
 
 
 def oracle_stream(ticks, sizes, issue, preserve):
@@ -446,6 +570,11 @@ def main():
         for i,result in enumerate(pool.map(work,tasks),1):
             rows.extend(result)
             print(f"{i}/{len(tasks)}",flush=True)
+    feedback_fields = next(([key for key in row if key.startswith("feedback_")]
+                            for row in rows if "feedback_pairs" in row), [])
+    for row in rows:
+        for key in feedback_fields:
+            row.setdefault(key, "")
     export(cfg.out/("turn-idle-oracle.csv" if cfg.oracle_only else "turn-idle-residency.csv"),rows)
     save(cfg.out/"manifest.json",dict(layers=cfg.layers,captured_step_cap=cfg.steps,
          seed=SEED,rows=len(rows),policies=cfg.policies,oracle_only=cfg.oracle_only,
