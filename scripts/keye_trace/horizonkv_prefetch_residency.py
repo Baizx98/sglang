@@ -9,6 +9,7 @@ import subprocess
 import numpy as np
 
 from horizonkv_activation_cache import digest, export, save
+from horizonkv_belady import compile_belady, pack, run
 from horizonkv_packed_row import read_capture
 from horizonkv_session_budget import (
     COUNTERS, LAYERS, SEED, Cache, agent_frames, chat_frames, interleave, wave_jobs,
@@ -17,6 +18,7 @@ from horizonkv_session_budget import (
 BASELINES = ("lfu4", "guard", "lru")
 EXPERIMENTS = ("union-lfu4", "debt-25", "debt-50", "debt-100", "guard-debt")
 WEIGHTS = {"debt-25": .25, "debt-50": .5, "debt-100": 1.0, "guard-debt": .5}
+ORACLE = None
 
 
 class SpeculativeCache(Cache):
@@ -81,8 +83,21 @@ def simulate(frames, size, issue, capacity, policy):
     return counts
 
 
+def oracle_rows(frames, capacities, width):
+    # Every ID in P∪D needs one transfer iff it was absent at issue.
+    # At commit all of U is available for admission. Packing it as one
+    # simultaneous batch matches the absolute H2D objective, with bypass.
+    requests = [np.union1d(demand, pred[:width]) for demand, pred in frames]
+    empty = np.empty(0, dtype=np.int32)
+    packed = pack(requests, [empty] * len(requests))
+    for capacity in capacities:
+        hits = run(ORACLE, capacity, packed)
+        loads = np.diff(packed[1][0]) - np.add.reduceat(hits, packed[1][0][:-1], dtype=np.int64)
+        yield dict(total_h2d_rows=int(loads.sum()), steady_h2d_rows=int(loads[8:].sum()))
+
+
 def worker(task):
-    name, data, split, records, layer, steps, issues, chat = task
+    name, data, split, records, layer, steps, issues, chat, oracle_only = task
     if data == "LMSYS-Chat-1M":
         sources = [chat_frames(chat, r, layer, steps) for r in records]
     else:
@@ -97,6 +112,13 @@ def worker(task):
         frames.append((interleave(demand, offsets[:-1]), interleave(candidate, offsets[:-1])))
     rows = []
     for issue in issues:
+        if oracle_only:
+            for cap, result in zip((2048, 4096),
+                                   oracle_rows(frames, (2048*len(records), 4096*len(records)),
+                                               issue * len(records)), strict=True):
+                rows.append(dict(wave=name, dataset=data, split=split, layer=layer, issue=issue,
+                                 capacity_per_request=cap, batch=len(records), steps=steps, **result))
+            continue
         for cap in (2048, 4096):
             for policy in BASELINES + EXPERIMENTS:
                 n = simulate(frames, int(offsets[-1]), issue * len(records), cap * len(records), policy)
@@ -118,25 +140,30 @@ def main():
     p.add_argument("--layers", type=int, nargs="+", default=LAYERS)
     p.add_argument("--issues", type=int, nargs="+", default=(0, 512, 2048))
     p.add_argument("--workers", type=int, default=16)
+    p.add_argument("--oracle-only", action="store_true")
     cfg = p.parse_args()
     waves = list(wave_jobs(cfg.agent, cfg.chat))
     _, _, chat_steps = read_capture(cfg.chat)
     tasks = [(name, data, split, records, layer,
               chat_steps if data == "LMSYS-Chat-1M" else min(32, *(r["steps"] for r in records)),
-              cfg.issues, cfg.chat)
+              cfg.issues, cfg.chat, cfg.oracle_only)
              for name, data, split, records in waves for layer in cfg.layers]
     cfg.out.mkdir(exist_ok=True, parents=True)
+    global ORACLE
+    if cfg.oracle_only:
+        ORACLE = compile_belady(cfg.out)
     rows = []
     with ProcessPoolExecutor(cfg.workers) as workers:
         for i, result in enumerate(workers.map(worker, tasks), 1):
             rows.extend(result)
             if i % 10 == 0 or i == len(tasks):
                 print(f"{i}/{len(tasks)}", flush=True)
-    export(cfg.out / "prefetch-residency.csv", rows)
+    export(cfg.out / ("union-oracle.csv" if cfg.oracle_only else "prefetch-residency.csv"), rows)
     save(cfg.out / "manifest.json", dict(agent=str(cfg.agent.resolve()), chat=str(cfg.chat.resolve()),
          agent_cohort_sha256={n: digest(cfg.agent / "cohort-v2" / f"{n}-requests.jsonl") for n in ("swe", "bfcl")},
          chat_selection_sha256=digest(cfg.chat / "selection.json"),
          layers=cfg.layers, issues=cfg.issues, seed=SEED, weights=WEIGHTS, rows=len(rows),
+         oracle_only=cfg.oracle_only,
          waves={name: [r["rid"] for r in records] for name, _, _, records in waves},
          script_sha256=digest(Path(__file__)),
          commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
