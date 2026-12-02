@@ -19,7 +19,8 @@ from horizonkv_session_budget import SEED, chat_frames, clean
 POLICIES = ("lru", "lfu4", "guard4", "guard16", "lease256", "ready256", "lease512",
             "lease256-charged", "turn-lru", "turn-guard", "turn-early", "turn-guard-charged",
             "turn-early-expire", "turn-early-expire-lru", "turn-early-expire-charged",
-            "bitmap-expire", "priced-lru", "priced-guard", "priced-ready", "priced-uncovered")
+            "bitmap-expire", "priced-lru", "priced-guard", "priced-ready", "priced-uncovered",
+            "priced-lru-start", "priced-guard-start", "priced-guard-start-high", "priced-guard-ready")
 EMPTY = np.empty(0, dtype=np.int32)
 ORACLE = None
 
@@ -322,17 +323,20 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None):
                     else:
                         if audit is not None:
                             base_order = (np.lexsort((pool,real_last[pool],value,protected))
-                                          if policy=="priced-guard"
+                                          if policy.startswith("priced-guard")
                                           else np.lexsort((pool,real_last[pool])))
                         ready=np.isin(owners,list(event.ready))
-                        if policy=="priced-ready":
+                        if policy in ("priced-ready","priced-guard-ready"):
                             waiting &= ready
+                        if "-start" in policy:
+                            waiting[:]=False
                         # Use only observed waits, joined readiness and the
                         # past early-access intersections, never wake_at.
                         estimated=bitmap.wait[owners]
                         delay=np.where(ready,0,np.abs(elapsed-estimated))
-                        bonus=np.where(starting,.5,np.where(waiting,.5/(1+delay),0))
-                        if policy=="priced-guard":
+                        floor=1.0 if policy.endswith("-high") else .5
+                        bonus=np.where(starting,floor,np.where(waiting,.5/(1+delay),0))
+                        if policy.startswith("priced-guard"):
                             value=np.maximum(value,bonus)
                         else:
                             protected=age==0
