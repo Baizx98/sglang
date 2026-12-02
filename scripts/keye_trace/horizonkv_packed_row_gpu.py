@@ -35,7 +35,7 @@ def sparse_records(Blob, Directory, Table, Src, Dst, OutK, OutV, PACKED:tl.const
     i = tl.arange(0,64)[None,:]
     e = t*64+i
     descriptor = tl.load(Directory + source) if PACKED else source.to(tl.int64)*(ROW*2)
-    start = descriptor & -2
+    start = tl.multiple_of(descriptor & -2, 64)
     if PACKED and (descriptor & 1) == 0:
         base = tl.load(Blob + start + e).to(tl.uint16)
         byte = tl.load(Blob + start + ROW + e//2)
@@ -73,12 +73,13 @@ class Step:
     query: torch.Tensor
 
 
-def schedule(demand, query, offsets, capacity, arena):
+def schedule(demand, query, topk, offsets, capacity, arena):
     resident = {}
     policy=Retain(int(offsets[-1]),capacity,"lfu4")
     out=[]
     active=np.zeros(arena,dtype=bool)
-    for t, (logical, q) in enumerate(zip(demand,query,strict=True)):
+    batch = len(offsets) - 1
+    for t, (logical, q, selected) in enumerate(zip(demand, query, topk, strict=True)):
         requests=[ids+begin for ids,begin in zip(logical,offsets[:-1],strict=True)]
         ids=np.concatenate(requests).astype(np.int32)
         missing=np.setdiff1d(ids,policy.resident,assume_unique=True)
@@ -87,9 +88,13 @@ def schedule(demand, query, offsets, capacity, arena):
         free=np.flatnonzero(~active)[:len(missing)].astype(np.int32)
         assert len(free)==len(missing)
         lookup=resident | dict(zip(map(int,missing),map(int,free),strict=True))
-        mapped=np.full((len(requests),K),-1,dtype=np.int32)
-        for i, row in enumerate(requests):
-            mapped[i,:len(row)]=[lookup[int(x)] for x in row]
+        current = offsets[1:] - len(demand) + t
+        resident_current = dict(zip(map(int, current), range(arena + t*batch, arena + (t+1)*batch), strict=True))
+        attention_slots = lookup | resident_current
+        mapped = np.full((batch, K), -1, dtype=np.int32)
+        for i, (row, base) in enumerate(zip(selected, offsets[:-1], strict=True)):
+            valid = row >= 0
+            mapped[i, valid] = [attention_slots[int(x)] for x in row[valid] + base]
         policy.commit(ids,t)
         resident={int(x):lookup[int(x)] for x in policy.resident}
         out.append(Step(*(torch.as_tensor(x,device="cuda") for x in (missing,free,mapped,q))))
@@ -97,7 +102,7 @@ def schedule(demand, query, offsets, capacity, arena):
 
 
 class Runner:
-    def __init__(self, words, table, arena):
+    def __init__(self, words, table, arena, current_ids):
         data,offsets,sizes,_=encode(words,table)
         self.row=pinned(data)
         self.raw=pinned(words.view(np.uint8))
@@ -106,8 +111,14 @@ class Runner:
         self.offsets=torch.as_tensor(offsets,device="cuda")
         self.table=torch.as_tensor(table,device="cuda")
         self.sizes=sizes
-        self.kv=tuple(torch.empty((arena,HEADS,HEAD_DIM),device="cuda",dtype=torch.bfloat16)
+        self.kv=tuple(torch.empty((arena+len(current_ids),HEADS,HEAD_DIM),device="cuda",dtype=torch.bfloat16)
                       for _ in range(2))
+        # Current-token K/V is produced on-device in live Decode. Seed these
+        # fixed slots outside timing, since the gather moves only historical KV.
+        current_words = words[current_ids].view(np.int16)
+        for tensor, current in zip(self.kv, np.split(current_words, 2, axis=1), strict=True):
+            payload = torch.as_tensor(current, device="cuda").view(torch.bfloat16)
+            tensor[arena:].copy_(payload.reshape(-1, HEADS, HEAD_DIM))
         self.workspace=KeyeDSAWorkspace()
 
     def run(self, steps, mode, attention, verify=False):
@@ -220,10 +231,12 @@ def main():
                 offsets=np.cumsum([0]+sizes)
                 q=[torch.stack(a) for a in zip(*(x[2] for x in cases),strict=True)]
                 d=list(zip(*(x[1] for x in cases),strict=True))
+                topk = list(zip(*(x[3] for x in cases), strict=True))
                 arena=(max(cfg.caps)+K)*len(records)
-                engine=Runner(np.concatenate([p[0] for p in cases]),tables[f"layer{layer:02}"],arena)
+                current_ids = (offsets[1:][None, :] - steps + np.arange(steps)[:, None]).ravel()
+                engine = Runner(np.concatenate([p[0] for p in cases]), tables[f"layer{layer:02}"], arena, current_ids)
                 for c in cfg.caps:
-                    plan=schedule(d,q,offsets,c*len(records),arena)
+                    plan=schedule(d,q,topk,offsets,c*len(records),arena)
                     checked=verify_all(engine,plan)
                     ids=np.concatenate([s.src.cpu().numpy() for s in plan])
                     for mode,attn,repeat,us in timings(engine,plan,cfg,random):
@@ -241,7 +254,8 @@ def main():
          capture_sha256=digest(cfg.capture/"selection.json"),table_sha256=digest(cfg.tables),
          commit=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip(),
          rows=len(data),dims=dict(heads=HEADS,head_dim=HEAD_DIM),steps=steps,
-         contract="Held-out real Keye BF16 payload and access addresses. P0. Historical KV only; "
+         contract="Held-out real Keye BF16 payload and access addresses. P0. "
+                  "Historical gather; native DSA gets the original Top-k order and local current KV. "
                   "CPU creates LFU trajectories outside timing. Transfer + optional native DSA."))
     print(cfg.out,flush=True)
 

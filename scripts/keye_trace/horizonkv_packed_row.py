@@ -42,7 +42,7 @@ def load_case(root, row, layer, steps):
     keys[:length] = bf16_words(history["main_k"])
     vals[:length] = bf16_words(history["main_v"])
     name = path.name.removesuffix("history.pt")
-    demand, query = [], []
+    demand, query, topk = [], [], []
     for t in range(steps):
         frame = read(p / f"{name}batchstep{t:03d}.pt")
         current = length + t - 1
@@ -55,7 +55,9 @@ def load_case(root, row, layer, steps):
         assert np.all(native <= current) and len(np.unique(native[native >= 0])) == (native >= 0).sum()
         demand.append(np.sort(native[(native >= 0) & (native < current)]))
         query.append(frame["query"][0].clone())
-    return np.concatenate((keys, vals), axis=1).reshape(-1, ELEMENTS), demand, query
+        topk.append(native)
+    words = np.concatenate((keys, vals), axis=1).reshape(-1, ELEMENTS)
+    return words, demand, query, topk
 
 
 def histograms(words):
@@ -130,19 +132,20 @@ def read_capture(root):
 
 def train(task):
     root,row,layer,steps = task
-    words,_,_=load_case(root,row,layer,steps)
+    words, _, _, _ = load_case(root, row, layer, steps)
     return layer, histograms(words)
 
 
 def workload(task):
     root,row,layer,steps,table=task
-    words,demand,_=load_case(root,row,layer,steps)
+    words, demand, _, _ = load_case(root, row, layer, steps)
     payload,offset,size,escapes=encode(words,table)
     np.testing.assert_array_equal(decode_cpu(payload,offset,table),words)
     out=[]
     for c in CAPACITIES:
         policy=Retain(len(words),c,"lfu4")
         missing,bytes_raw,bytes_rows,bytes_block = 0,0,0,0
+        first_misses, first_record_bytes = 0, 0
         # Hypothetical whole-block decoder using exactly the same compressed
         # rows. Ignore its extra headers to give that comparator an advantage.
         page_sum=np.bincount(np.arange(len(words))//64,weights=size).astype(np.int64)
@@ -152,12 +155,16 @@ def workload(task):
             bytes_raw+=len(miss)*RAW_BYTES
             bytes_rows+=int(size[miss].sum())
             bytes_block+=int(page_sum[np.unique(miss//64)].sum())
+            if t == 0:
+                first_misses = len(miss)
+                first_record_bytes = int(size[miss].sum())
             policy.commit(ids,t)
         out.append(dict(unit=row["rid"],dataset=row["dataset"],session=row["session"],
                         turn=row["turn"],split=row["split"],layer=layer,capacity=c,
                         prompt_tokens=row["prompt_tokens"],steps=steps,logical_rows=len(words),
                         packed_rows=int((size==PACKED_BYTES).sum()),escape_p99=float(np.quantile(escapes,.99)),
                         misses=missing,raw_bytes=bytes_raw,record_bytes=bytes_rows,
+                        first_misses=first_misses,first_record_bytes=first_record_bytes,
                         whole_64row_page_bytes=bytes_block, host_record_bytes=len(payload),
                         host_directory_bytes=len(offset)*8))
     return out
