@@ -8,8 +8,7 @@ import subprocess
 
 import numpy as np
 
-from horizonkv_activation_cache import digest, export, jsonl, save
-from horizonkv_layer_budget import load_native
+from horizonkv_activation_cache import arrays, digest, export, jsonl, save
 
 LAYERS = (1, 8, 16, 24, 36, 47)
 CAPACITIES = (1024, 2048, 4096)
@@ -147,11 +146,13 @@ def simulate(exact, predicted, canonical, cap, policy, issue, scope):
 def worker(task):
     (name, dataset, fold, length, records), layer = task
     bases, aliases, all_common, saved_rows = map_ids(records)
-    packs = [load_native(r, layer)[:2] for r in records]
-    d = [np.concatenate([x + start for x, start in zip(rows, bases[:-1], strict=True)])
+    packs = [arrays(r, layer, True) for r in records]
+    d = [np.concatenate([x[x >= 0] + start for x, start in zip(rows, bases[:-1], strict=True)])
          for rows in zip(*(p[0] for p in packs), strict=True)]
-    p = [tuple(x + start for x, start in zip(rows, bases[:-1], strict=True))
+    p = [tuple(x[x >= 0] + start for x, start in zip(rows, bases[:-1], strict=True))
          for rows in zip(*(p[1] for p in packs), strict=True)]
+    assert all(len(np.unique(ids)) == len(ids) for ids in d)
+    assert all(len(np.unique(ids)) == len(ids) for group in p for ids in group)
     rows = []
     for cap in CAPACITIES:
         for issue in ISSUES:
