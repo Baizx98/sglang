@@ -43,7 +43,7 @@ def input_for(records, layer):
     return base, d, p, q
 
 
-def reference(universe, d, p, cap, mode):
+def reference(universe, d, p, cap, mode, delayed=False):
     steps = len(d)
     inputs = (*flattened(d), *flattened(p))
     before = np.full((steps, cap), -1, dtype=np.int32)
@@ -52,7 +52,7 @@ def reference(universe, d, p, cap, mode):
     misses = np.zeros(steps, dtype=np.int64)
     fn_out = (EMPTY, before, after, count, misses)
     code = RUNNER(universe, steps, *(x.ctypes.data for x in inputs), cap, 0, BASELINES[mode],
-                  0, *(x.ctypes.data for x in fn_out))
+                  int(delayed), *(x.ctypes.data for x in fn_out))
     if code:
         raise ValueError(f"Reference exited with {code}")
     return before, int(misses.sum())
