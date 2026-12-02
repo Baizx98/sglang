@@ -15,7 +15,8 @@ from horizonkv_belady import compile_belady, pack, run
 from horizonkv_packed_row import load_case, read_capture
 from horizonkv_session_budget import SEED, clean
 
-POLICIES = ("lru", "lfu4", "guard4", "guard16", "lease256", "ready256", "lease512", "lease256-charged")
+POLICIES = ("lru", "lfu4", "guard4", "guard16", "lease256", "ready256", "lease512",
+            "lease256-charged", "turn-lru", "turn-guard", "turn-early", "turn-guard-charged")
 EMPTY = np.empty(0, dtype=np.int32)
 ORACLE = None
 
@@ -126,6 +127,11 @@ def replay(ticks, sizes, capacity, issue, policy):
     seen=np.zeros(n,dtype=bool)
     discarded=np.zeros(n,dtype=bool)
     anchor=np.zeros(n,dtype=bool)
+    owner_turn=np.full(len(sizes),-1,dtype=np.int16)
+    last_turn=np.full(n,-2,dtype=np.int16)
+    turn_streak=np.zeros(n,dtype=np.uint8)
+    last_early=np.full(n,-2,dtype=np.int16)
+    early_streak=np.zeros(n,dtype=np.uint8)
     hints=np.zeros(n,dtype=np.float32)
     prior_hints=EMPTY
     dormant_since=np.full(len(sizes),-1,dtype=np.int32)
@@ -133,7 +139,13 @@ def replay(ticks, sizes, capacity, issue, policy):
     counters=np.zeros(12,dtype=np.int64)
     lease=512 if policy=="lease512" else 256
     is_lease="lease" in policy or policy=="ready256"
-    charge=((2*n+lease*len(sizes)*4+2047)//2048 if policy.endswith("charged") else 0)
+    across_calls=policy.startswith("turn-")
+    budget_meta=0
+    if policy=="lease256-charged":
+        budget_meta=2*n+lease*len(sizes)*4
+    elif policy=="turn-guard-charged":
+        budget_meta=3*n
+    charge=(budget_meta+2047)//2048
     half=16 if policy=="guard16" else 4
     p95=[]
     for event in ticks:
@@ -147,11 +159,16 @@ def replay(ticks, sizes, capacity, issue, policy):
             real_last[k]=-1
             heat[k]=0
             repeated[k]=False
+            last_turn[k]=-2
+            last_early[k]=-2
+            turn_streak[k]=0
+            early_streak[k]=0
             seen[k]=False
             discarded[k]=False
             count[a:b]=0
             anchor[a:b]=False
             dormant_since[i]=-1
+            owner_turn[i]+=1
         phase0=0
         for i,local,d,p in event.run:
             d=d+offsets[i]
@@ -176,6 +193,16 @@ def replay(ticks, sizes, capacity, issue, policy):
             heat[d]=1+heat[d]*np.exp2((last-t)/half)
             real_last[d]=t
             repeated[d]=last>=0
+            if across_calls:
+                now=owner_turn[i]
+                newly_used=d[last_turn[d]!=now]
+                turn_streak[newly_used]=np.where(last_turn[newly_used]==now-1,
+                                                  turn_streak[newly_used]+1, 1)
+                last_turn[newly_used]=now
+                if local<4 and policy=="turn-early":
+                    first=d[last_early[d]!=now]
+                    early_streak[first]=np.where(last_early[first]==now-1,early_streak[first]+1,1)
+                    last_early[first]=now
             count[d]+=1
             resident[d]=True
         p95.append(phase0)
@@ -204,6 +231,15 @@ def replay(ticks, sizes, capacity, issue, policy):
                 held=anchor[pool] & (dormant_since[owner[pool]]>=0) & (t-dormant_since[owner[pool]]<=64)
                 if policy=="ready256":
                     held &= np.isin(owner[pool],list(event.ready))
+                if across_calls:
+                    owner_epoch=owner_turn[owner[pool]]
+                    streak=early_streak[pool] if policy=="turn-early" else turn_streak[pool]
+                    observed=last_early[pool] if policy=="turn-early" else last_turn[pool]
+                    since=dormant_since[owner[pool]]
+                    held=(streak>=2) & (owner_epoch-observed<=1) & ((since<0)|(t-since<=64))
+                    if policy=="turn-lru":
+                        protected=age==0
+                        value=real_last[pool]
                 # Lease priority remains below the active true-reuse protection.
                 order=np.lexsort((pool,real_last[pool],value,held,protected))
             killed=pool[order[:excess]]
