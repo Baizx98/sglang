@@ -19,7 +19,7 @@ from horizonkv_session_budget import SEED, chat_frames, clean
 POLICIES = ("lru", "lfu4", "guard4", "guard16", "lease256", "ready256", "lease512",
             "lease256-charged", "turn-lru", "turn-guard", "turn-early", "turn-guard-charged",
             "turn-early-expire", "turn-early-expire-lru", "turn-early-expire-charged",
-            "bitmap-expire", "priced-lru", "priced-guard", "priced-ready")
+            "bitmap-expire", "priced-lru", "priced-guard", "priced-ready", "priced-uncovered")
 EMPTY = np.empty(0, dtype=np.int32)
 ORACLE = None
 
@@ -169,7 +169,7 @@ def schedule(streams, batch, gap):
         now+=1
 
 
-def replay(ticks, sizes, capacity, issue, policy):
+def replay(ticks, sizes, capacity, issue, policy, audit=None):
     offsets=np.cumsum([0]+sizes,dtype=np.int32)
     n=int(offsets[-1])
     resident=np.zeros(n,dtype=bool)
@@ -236,7 +236,8 @@ def replay(ticks, sizes, capacity, issue, policy):
         for i,local,d,p in event.run:
             local_step[i]=local
             if bitmap is not None and local<4:
-                bitmap.touch(i, d)
+                early = np.setdiff1d(d, p[:issue], assume_unique=True) if policy=="priced-uncovered" else d
+                bitmap.touch(i, early)
             d=d+offsets[i]
             wanted=p[:issue]+offsets[i]
             if len(p):
@@ -318,6 +319,10 @@ def replay(ticks, sizes, capacity, issue, policy):
                     if policy=="bitmap-expire":
                         held=waiting|starting
                     else:
+                        if audit is not None:
+                            base_order = (np.lexsort((pool,real_last[pool],value,protected))
+                                          if policy=="priced-guard"
+                                          else np.lexsort((pool,real_last[pool])))
                         ready=np.isin(owners,list(event.ready))
                         if policy=="priced-ready":
                             waiting &= ready
@@ -333,6 +338,14 @@ def replay(ticks, sizes, capacity, issue, policy):
                             value=np.maximum(1.0/(age+1),bonus)
                 # Lease priority remains below the active true-reuse protection.
                 order=np.lexsort((pool,real_last[pool],value,held,protected))
+                if price and audit is not None:
+                    selected = pool[order[excess:]]
+                    original = pool[base_order[excess:]]
+                    promoted = np.setdiff1d(selected, original, assume_unique=True)
+                    displaced = np.setdiff1d(original, selected, assume_unique=True)
+                    if len(promoted):
+                        audit(t, promoted, displaced, dormant_since[owner[promoted]]>=0,
+                              dormant_since[owner[displaced]]>=0)
             killed=pool[order[:excess]]
             resident[killed]=False
             discarded[killed]=True
@@ -408,9 +421,15 @@ def main():
     p.add_argument("--workers",default=12,type=int)
     p.add_argument("--oracle-only",action="store_true")
     p.add_argument("--policies",nargs="+",choices=POLICIES,default=POLICIES)
+    p.add_argument("--datasets",nargs="+",help="Replay only the named datasets")
     cfg=p.parse_args()
+    code_sha=digest(Path(__file__))
+    commit=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip()
     tasks=[task+(cfg.oracle_only,cfg.policies)
-           for task in cohort(cfg.agent,cfg.dialogue,cfg.layers,cfg.steps)]
+           for task in cohort(cfg.agent,cfg.dialogue,cfg.layers,cfg.steps)
+           if not cfg.datasets or task[0] in cfg.datasets]
+    if not tasks or (cfg.datasets and {task[0] for task in tasks} != set(cfg.datasets)):
+        p.error("--datasets includes an unavailable workload")
     cfg.out.mkdir(exist_ok=True,parents=True)
     global ORACLE
     if cfg.oracle_only:
@@ -423,11 +442,11 @@ def main():
     export(cfg.out/("turn-idle-oracle.csv" if cfg.oracle_only else "turn-idle-residency.csv"),rows)
     save(cfg.out/"manifest.json",dict(layers=cfg.layers,captured_step_cap=cfg.steps,
          seed=SEED,rows=len(rows),policies=cfg.policies,oracle_only=cfg.oracle_only,
-         agent=str(cfg.agent.resolve()),dialogue=str(cfg.dialogue.resolve()),code_sha=digest(Path(__file__)),
+         agent=str(cfg.agent.resolve()),dialogue=str(cfg.dialogue.resolve()),code_sha=code_sha,
          groups={f"{d}-{f}-{g}":[n for n,_ in rows] for d,f,g,rows,*_ in tasks},
          dataset_digest={n:digest(cfg.agent/"cohort-v2"/f"{n}-requests.jsonl") for n in ("swe","bfcl")},
          dialogue_digest=digest(cfg.dialogue/"selection.json"),
-         commit=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip(),
+         commit=commit,
          contract="True per-call model access; artificial FIFO arrival with fixed decode-tick gaps; "
                   "same-session exact prompt-prefix identity; no speculative use affects true heat."))
 
