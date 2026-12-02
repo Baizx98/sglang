@@ -16,8 +16,11 @@ from horizonkv_session_budget import (
 )
 
 BASELINES = ("lfu4", "guard", "lru")
-EXPERIMENTS = ("union-lfu4", "debt-25", "debt-50", "debt-100", "guard-debt")
-WEIGHTS = {"debt-25": .25, "debt-50": .5, "debt-100": 1.0, "guard-debt": .5}
+EXPERIMENTS = ("union-lfu4", "debt-25", "debt-50", "debt-100", "guard-debt",
+               "guard-uncovered", "guard-uncovered-debt")
+WEIGHTS = {"debt-25": .25, "debt-50": .5, "debt-100": 1.0,
+           "guard-debt": .5, "guard-uncovered-debt": .5}
+UNCOVERED_WEIGHTS = {"guard-uncovered": 1.0, "guard-uncovered-debt": 1.0}
 ORACLE = None
 
 
@@ -26,6 +29,7 @@ class SpeculativeCache(Cache):
         super().__init__(size, kind)
         self.speculative_heat = np.zeros(size, dtype=np.float64)
         self.speculative_last = np.full(size, -1, dtype=np.int16)
+        self.uncovered_heat = np.zeros(size, dtype=np.float64)
 
     def commit_transfers(self, demand, full_prediction, issue, step, capacity):
         mode = self.kind
@@ -36,24 +40,31 @@ class SpeculativeCache(Cache):
         self.heat[demand] += scale
         self.resident[demand] = True
         speculation = np.setdiff1d(full_prediction[:issue], demand, assume_unique=True)
+        if mode in UNCOVERED_WEIGHTS and issue:
+            uncovered = np.setdiff1d(demand, full_prediction[:issue], assume_unique=True)
+            self.uncovered_heat[uncovered] += scale
         recent = (self.speculative_last[speculation] >= max(0, step - 4))
         self.speculative_last[speculation] = step
         # Only candidates in the actual issued prefix belong here. A hotness
         # update on a resident row measures an avoided transfer, never DSA use.
         self.speculative_heat[speculation] += scale
         admitted = speculation if mode == "union-lfu4" else speculation[recent]
+        if mode == "guard-uncovered":
+            admitted = admitted[:0]
         self.resident[admitted] = True
         pool = np.flatnonzero(self.resident)
         excess = len(pool) - capacity
-        if mode == "guard-debt":
+        if mode.startswith("guard-"):
             self.hint[self.previous_prediction] = 0.0
             if len(full_prediction):
                 self.hint[full_prediction] = 2.0 - np.arange(len(full_prediction)) / len(full_prediction)
             self.previous_prediction = full_prediction
         if excess <= 0:
             return
-        score = self.heat[pool] + WEIGHTS.get(mode, 1.0) * self.speculative_heat[pool]
-        if mode == "guard-debt":
+        speculative_weight = 1.0 if mode == "union-lfu4" else WEIGHTS.get(mode, 0.0)
+        score = (self.heat[pool] + speculative_weight * self.speculative_heat[pool]
+                 + UNCOVERED_WEIGHTS.get(mode, 0.0) * self.uncovered_heat[pool])
+        if mode.startswith("guard-"):
             protected = (self.repeated[pool] & (step - self.last[pool] <= 2)
                          & (self.heat[pool] >= 1.5 * scale))
             score = score + self.hint[pool] * scale
@@ -162,7 +173,8 @@ def main():
     save(cfg.out / "manifest.json", dict(agent=str(cfg.agent.resolve()), chat=str(cfg.chat.resolve()),
          agent_cohort_sha256={n: digest(cfg.agent / "cohort-v2" / f"{n}-requests.jsonl") for n in ("swe", "bfcl")},
          chat_selection_sha256=digest(cfg.chat / "selection.json"),
-         layers=cfg.layers, issues=cfg.issues, seed=SEED, weights=WEIGHTS, rows=len(rows),
+         layers=cfg.layers, issues=cfg.issues, seed=SEED, weights=WEIGHTS,
+         uncovered_weights=UNCOVERED_WEIGHTS, rows=len(rows),
          oracle_only=cfg.oracle_only,
          waves={name: [r["rid"] for r in records] for name, _, _, records in waves},
          script_sha256=digest(Path(__file__)),
