@@ -49,8 +49,16 @@ def make_waves(source):
 
 
 def launch(root, mode, cfg, waves):
-    root.mkdir()
-    selected = inventory(GPUS, require_idle=True)
+    deadline = time.monotonic() + 45
+    while True:
+        try:
+            selected = inventory(GPUS, require_idle=True)
+            break
+        except RuntimeError as exc:
+            if "another compute process" not in str(exc) or time.monotonic() >= deadline:
+                raise
+            time.sleep(2)
+    root.mkdir(exist_ok=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("KEYE_", "SGLANG_"))}
     options = dict(
         CUDA_VISIBLE_DEVICES=",".join(GPUS), KEYE_SM80_DSA="1", KEYE_SM80_EXACT_TOPK="1",
@@ -190,6 +198,7 @@ def main():
     p.add_argument("--port", type=int, default=31391)
     p.add_argument("--capacity", type=int, default=2048)
     p.add_argument("--steps", type=int, default=12)
+    p.add_argument("--mode", choices=(*MODES, "both", "audit"), default="both")
     cfg = p.parse_args()
     cfg.out = cfg.out.resolve()
     cfg.out.mkdir(exist_ok=True, parents=True)
@@ -198,9 +207,12 @@ def main():
          capacity=cfg.capacity, steps=cfg.steps, waves=[
             w | {"requests": [{k: v for k, v in r.items() if k != "input_ids"}
                               for r in w["requests"]]} for w in waves]))
-    for mode in MODES:
+    modes = MODES if cfg.mode == "both" else () if cfg.mode == "audit" else (cfg.mode,)
+    for mode in modes:
         launch(cfg.out / mode, mode, cfg, waves)
-    summarize(cfg.out, waves, cfg.steps)
+    if all(all((cfg.out / mode / f"response-{w['name']}.json").exists() for w in waves)
+           for mode in MODES):
+        summarize(cfg.out, waves, cfg.steps)
     print(cfg.out, flush=True)
 
 
