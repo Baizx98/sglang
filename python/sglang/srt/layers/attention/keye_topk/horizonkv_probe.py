@@ -240,7 +240,16 @@ class HostLayer:
         flat = slots.reshape(-1)
         valid = flat >= 0
         selected = flat[valid].tolist()
+        remapped = None
         with span(batch, layer_id, "kv_lookup_host"):
+            if (os.getenv("KEYE_HORIZON_COMPACT_BATCH_KV") == "1"
+                    and len(set(selected)) < len(selected)):
+                # Resolve aliases by the actual host pool slot. The compact
+                # stage has one row per payload; each query keeps its order
+                # through the remapped selection table.
+                flat, inverse = torch.unique(flat[valid], sorted=True, return_inverse=True)
+                remapped = torch.full(slots.shape, -1, dtype=torch.int32)
+                remapped.view(-1)[valid] = inverse.to(torch.int32)
             # Snapshot all requests before any update; copy hits before evicting
             # so a working set larger than capacity still computes exact attention.
             hits = {
@@ -375,8 +384,9 @@ class HostLayer:
                 }
             batch._horizon_previous_selected = previous
             batch._horizon_previous_physical = previous_physical
-        remapped = torch.arange(flat.numel(), dtype=torch.int32).reshape_as(slots)
-        remapped[slots < 0] = -1
+        if remapped is None:
+            remapped = torch.arange(flat.numel(), dtype=torch.int32).reshape_as(slots)
+            remapped[slots < 0] = -1
         return stage_k, stage_v, remapped.to(self.device)
 
 
