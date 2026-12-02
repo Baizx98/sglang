@@ -72,6 +72,16 @@ def unrelated_documents(cohorts, split):
             r["length_bucket_upper"] for r in group), group
 
 
+def combine_waves(cases, documents_per_wave):
+    for offset in range(0, len(cases) - documents_per_wave + 1, documents_per_wave):
+        selected = cases[offset:offset + documents_per_wave]
+        _, dataset, split, _, _ = selected[0]
+        assert all(c[1:3] == (dataset, split) for c in selected)
+        rows = list(chain.from_iterable(c[4] for c in selected))
+        assert len({r["input_ids_sha256"] for r in rows}) == len(rows)
+        yield f"combined-{offset:02}", dataset, split, max(c[3] for c in selected), rows
+
+
 def map_ids(records):
     maps = []
     bases = np.cumsum([0] + [r["prompt_tokens"] + r["steps"] for r in records])
@@ -163,7 +173,7 @@ def simulate(exact, predicted, canonical, cap, policy, issue, scope):
         rows += [("dma-coalesced", compressed_p, compressed_d), ("borrow-resident", ghost_p, ghost_d)]
     else:
         rows.append(("canonical-duplicate-dma", repeated_p, repeated_d))
-    return [dict(scope=kind, policy=policy, capacity_per_request=cap // BATCH, issue=issue,
+    return [dict(scope=kind, policy=policy, capacity_per_request=cap // len(predicted[0]), issue=issue,
                  requests=logical_requests, unique_within_step=collapsed_requests,
                  private_or_shared_start_hits=hit, prefetch_loads=pre,
                  demand_loads=needed, bytes_per_row=BYTES) for kind, pre, needed in rows]
@@ -187,8 +197,8 @@ def worker(task):
         for issue in ISSUES:
             for replacement in ("lru", "lfu4"):
                 for scope in ("private", "shared"):
-                    rows.extend(simulate(d, p, aliases, cap * BATCH, replacement, issue, scope))
-    info = dict(unit=name, dataset=dataset, split=fold, length_bucket=length,
+                    rows.extend(simulate(d, p, aliases, cap * len(records), replacement, issue, scope))
+    info = dict(unit=name, dataset=dataset, split=fold, length_bucket=length, batch=len(records),
                 layer=layer, common_prompt_tokens=all_common, dedup_prompt_rows=saved_rows,
                 min_prompt_tokens=min(r["prompt_tokens"] for r in records))
     return [info | working_counts | r for r in rows]
@@ -203,6 +213,8 @@ def main():
     parser.add_argument("--layers", nargs="+", type=int, choices=range(1, 48), default=LAYERS)
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--unrelated-documents", action="store_true")
+    parser.add_argument("--combine", type=int, choices=(1, 2, 4), default=1,
+                        help="Merge disjoint four-question document groups in one batch")
     cfg = parser.parse_args()
     source, out = cfg.source.resolve(), cfg.out.resolve()
     out.mkdir(exist_ok=True, parents=True)
@@ -211,7 +223,9 @@ def main():
         layers = layers[:1]
     cohorts = read_inputs(source, layers)
     cases = list(unrelated_documents(cohorts, cfg.split) if cfg.unrelated_documents else
-                 group_cases(cohorts, cfg.split, cfg.smoke))
+                 group_cases(cohorts, cfg.split, cfg.smoke and cfg.combine == 1))
+    if cfg.combine > 1:
+        cases = list(combine_waves(cases, cfg.combine))
     if cfg.smoke:
         cases = cases[:1]
     manifest = [dict(unit=name, dataset=dataset, split=split, length_bucket=length,
@@ -219,7 +233,7 @@ def main():
                      input_hashes=[r["input_ids_sha256"] for r in rs])
                 for name, dataset, split, length, rs in cases]
     tasks = [(case, l) for case in cases for l in layers]
-    print(f"{len(cases)} distinct four-request cohorts, {len(tasks)} layer cases", flush=True)
+    print(f"{len(cases)} B{BATCH * cfg.combine} cohorts, {len(tasks)} layer cases", flush=True)
     with ProcessPoolExecutor(max_workers=cfg.workers) as pool:
         rows = list(chain.from_iterable(pool.map(worker, tasks)))
     export(out / "shared-prefix-by-layer.csv", rows)
@@ -228,7 +242,7 @@ def main():
         input_sha256={f: digest(source / f) for f in ("requests.jsonl", "events/manifest.jsonl")},
         commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         cohorts=manifest, capacities=CAPACITIES, issues=ISSUES, layers=layers,
-        batch=BATCH, alignment_rows=64, smoke=cfg.smoke, rows=len(rows),
+        batch=BATCH * cfg.combine, alignment_rows=64, smoke=cfg.smoke, rows=len(rows),
         unrelated_documents=cfg.unrelated_documents,
         contract="Distinct actual prompts grouped by matching input prefix; synchronized replay "
                  "of recorded steps; physical aliases model established prefix-cache identity."))
