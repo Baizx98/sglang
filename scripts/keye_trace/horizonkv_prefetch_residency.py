@@ -109,7 +109,7 @@ def oracle_rows(frames, capacities, width):
 
 
 def worker(task):
-    name, data, split, records, layer, steps, issues, chat, oracle_only = task
+    name, data, split, records, layer, steps, issues, chat, oracle_mode = task
     if data == "LMSYS-Chat-1M":
         sources = [chat_frames(chat, r, layer, steps) for r in records]
     else:
@@ -124,12 +124,25 @@ def worker(task):
         frames.append((interleave(demand, offsets[:-1]), interleave(candidate, offsets[:-1])))
     rows = []
     for issue in issues:
-        if oracle_only:
+        if oracle_mode == "traffic":
             for cap, result in zip((2048, 4096),
                                    oracle_rows(frames, (2048*len(records), 4096*len(records)),
                                                issue * len(records)), strict=True):
                 rows.append(dict(wave=name, dataset=data, split=split, layer=layer, issue=issue,
                                  capacity_per_request=cap, batch=len(records), steps=steps, **result))
+            continue
+        if oracle_mode == "critical":
+            from horizonkv_critical_oracle import interval_histogram, solve
+
+            demand, prediction = zip(*frames, strict=True)
+            problem = interval_histogram(int(offsets[-1]), demand, prediction, issue * len(records))
+            for cap in (2048, 4096):
+                for objective in ("traffic-first", "demand-first"):
+                    volume, exposed = solve(problem, cap * len(records), objective)
+                    rows.append(dict(wave=name, dataset=data, split=split, layer=layer, issue=issue,
+                                     capacity_per_request=cap, batch=len(records), steps=steps,
+                                     objective=objective, total_h2d_rows=volume,
+                                     demand_loads=exposed))
             continue
         for cap in (2048, 4096):
             for policy in BASELINES + EXPERIMENTS:
@@ -152,13 +165,16 @@ def main():
     p.add_argument("--layers", type=int, nargs="+", default=LAYERS)
     p.add_argument("--issues", type=int, nargs="+", default=(0, 512, 2048))
     p.add_argument("--workers", type=int, default=16)
-    p.add_argument("--oracle-only", action="store_true")
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument("--oracle-only", action="store_true")
+    modes.add_argument("--critical-oracle", action="store_true")
     cfg = p.parse_args()
+    oracle_mode = "critical" if cfg.critical_oracle else "traffic" if cfg.oracle_only else None
     waves = list(wave_jobs(cfg.agent, cfg.chat))
     _, _, chat_steps = read_capture(cfg.chat)
     tasks = [(name, data, split, records, layer,
               chat_steps if data == "LMSYS-Chat-1M" else min(32, *(r["steps"] for r in records)),
-              cfg.issues, cfg.chat, cfg.oracle_only)
+              cfg.issues, cfg.chat, oracle_mode)
              for name, data, split, records in waves for layer in cfg.layers]
     cfg.out.mkdir(exist_ok=True, parents=True)
     global ORACLE
@@ -170,13 +186,16 @@ def main():
             rows.extend(result)
             if i % 10 == 0 or i == len(tasks):
                 print(f"{i}/{len(tasks)}", flush=True)
-    export(cfg.out / ("union-oracle.csv" if cfg.oracle_only else "prefetch-residency.csv"), rows)
+    filename = {None: "prefetch-residency.csv", "traffic": "union-oracle.csv",
+                "critical": "critical-oracle.csv"}[oracle_mode]
+    export(cfg.out / filename, rows)
     save(cfg.out / "manifest.json", dict(agent=str(cfg.agent.resolve()), chat=str(cfg.chat.resolve()),
          agent_cohort_sha256={n: digest(cfg.agent / "cohort-v2" / f"{n}-requests.jsonl") for n in ("swe", "bfcl")},
          chat_selection_sha256=digest(cfg.chat / "selection.json"),
          layers=cfg.layers, issues=cfg.issues, seed=SEED, weights=WEIGHTS,
          uncovered_weights=UNCOVERED_WEIGHTS, rows=len(rows),
          oracle_only=cfg.oracle_only,
+         oracle_mode=oracle_mode,
          waves={name: [r["rid"] for r in records] for name, _, _, records in waves},
          script_sha256=digest(Path(__file__)),
          commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
