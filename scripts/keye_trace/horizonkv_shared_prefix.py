@@ -22,7 +22,7 @@ def common(a, b):
     return next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
 
 
-def read_inputs(root):
+def read_inputs(root, layers=LAYERS):
     chunks = {(r["request_id"], r["target_layer_id"]): root / "events" / r["file"]
               for r in jsonl(root / "events/manifest.jsonl")}
     cohorts = defaultdict(list)
@@ -31,7 +31,7 @@ def read_inputs(root):
     for r in jsonl(root / "requests.jsonl"):
         assert len(r["input_ids"]) == r["prompt_tokens"]
         r["steps"] = steps
-        r["chunks"] = {l: chunks[r["rid"], l] for l in LAYERS}
+        r["chunks"] = {l: chunks[r["rid"], l] for l in layers}
         cohorts[r["dataset"], r["split"], r["length_bucket_upper"]].append(r)
     return cohorts
 
@@ -200,12 +200,16 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--workers", type=int, default=24)
     parser.add_argument("--split", default="test")
+    parser.add_argument("--layers", nargs="+", type=int, choices=range(1, 48), default=LAYERS)
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--unrelated-documents", action="store_true")
     cfg = parser.parse_args()
     source, out = cfg.source.resolve(), cfg.out.resolve()
     out.mkdir(exist_ok=True, parents=True)
-    cohorts = read_inputs(source)
+    layers = tuple(dict.fromkeys(cfg.layers))
+    if cfg.smoke:
+        layers = layers[:1]
+    cohorts = read_inputs(source, layers)
     cases = list(unrelated_documents(cohorts, cfg.split) if cfg.unrelated_documents else
                  group_cases(cohorts, cfg.split, cfg.smoke))
     if cfg.smoke:
@@ -214,7 +218,7 @@ def main():
                      request_ids=[r["rid"] for r in rs], case_ids=[r["case_id"] for r in rs],
                      input_hashes=[r["input_ids_sha256"] for r in rs])
                 for name, dataset, split, length, rs in cases]
-    tasks = [(case, l) for case in cases for l in (LAYERS[:1] if cfg.smoke else LAYERS)]
+    tasks = [(case, l) for case in cases for l in layers]
     print(f"{len(cases)} distinct four-request cohorts, {len(tasks)} layer cases", flush=True)
     with ProcessPoolExecutor(max_workers=cfg.workers) as pool:
         rows = list(chain.from_iterable(pool.map(worker, tasks)))
@@ -223,7 +227,7 @@ def main():
         source=str(source), code_sha256=digest(Path(__file__)),
         input_sha256={f: digest(source / f) for f in ("requests.jsonl", "events/manifest.jsonl")},
         commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-        cohorts=manifest, capacities=CAPACITIES, issues=ISSUES, layers=LAYERS,
+        cohorts=manifest, capacities=CAPACITIES, issues=ISSUES, layers=layers,
         batch=BATCH, alignment_rows=64, smoke=cfg.smoke, rows=len(rows),
         unrelated_documents=cfg.unrelated_documents,
         contract="Distinct actual prompts grouped by matching input prefix; synchronized replay "
