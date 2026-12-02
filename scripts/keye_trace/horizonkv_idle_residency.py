@@ -1,0 +1,269 @@
+"""Replay row retention across interleaved Agent calls with explicit idle gaps."""
+
+import argparse
+from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path
+import subprocess
+
+import numpy as np
+
+from horizonkv_activation_cache import arrays, digest, export, jsonl, prefix_length, read_agent, save
+from horizonkv_packed_row import load_case, read_capture
+from horizonkv_session_budget import SEED, clean
+
+POLICIES = ("lru", "lfu4", "guard4", "guard16", "lease256", "ready256", "lease512", "lease256-charged")
+EMPTY = np.empty(0, dtype=np.int32)
+
+
+@dataclass
+class Call:
+    prompt: int
+    prefix: int
+    frames: list
+
+
+@dataclass
+class Tick:
+    step: int
+    start: list
+    run: list
+    end: list
+    ready: set
+
+
+def cohort(agent, dialogue, layers, max_steps):
+    teams = defaultdict(list)
+    for data, session, _, rows in read_agent(agent):
+        fold = rows[0].get("split")
+        if fold is None:
+            fold = ("development" if int(sha256(f"{SEED}/{session}".encode()).hexdigest(),16) % 3 == 0
+                    else "heldout")
+        if fold != "pilot":
+            teams[data, fold].append((session, rows))
+    for (data, fold), groups in sorted(teams.items()):
+        groups.sort(key=lambda item: sha256(f"{SEED}/{item[0]}".encode()).digest())
+        if len(groups)<4:
+            continue
+        groups_count = max(1, len(groups)//6)
+        for idx, positions in enumerate(np.array_split(np.arange(len(groups)),groups_count)):
+            selected = [groups[i] for i in positions]
+            for layer in layers:
+                yield (data, fold, idx, selected, layer, max_steps, None)
+    selected, _, _ = read_capture(dialogue)
+    inputs = {r["rid"]:r["input_ids"] for r in jsonl(dialogue/"requests.jsonl")}
+    grouped = defaultdict(list)
+    for item in selected:
+        if item["dataset"]=="LMSYS-Chat-1M" and item["split"]=="test":
+            grouped[item["session"]].append(item)
+    for items in grouped.values():
+        items.sort(key=lambda r:r["turn"])
+        prior = []
+        for item in items:
+            item["shared_prefix_tokens"] = prefix_length(prior, inputs[item["rid"]])
+            prior = inputs[item["rid"]]
+    for layer in layers:
+        yield ("LMSYS-Chat-1M","heldout",0,list(grouped.items()),layer,max_steps,dialogue)
+
+
+def record(row, layer, max_steps, dialogue):
+    n = row["prompt_tokens"]
+    if dialogue:
+        _, _, steps = read_capture(dialogue)
+        _, d, _, _ = load_case(dialogue, row, layer, steps)
+        k = [(x, EMPTY) for x in d]
+    else:
+        d,p = arrays(row, layer, False)
+        k = [(clean(x),clean(y)) for x,y in zip(d[:max_steps],p[:max_steps],strict=True)]
+    assert k
+    return Call(n, row["shared_prefix_tokens"], k)
+
+
+def schedule(streams, batch, gap):
+    now = 0
+    state = np.zeros(len(streams),dtype=np.int32)
+    wake = np.zeros(len(streams),dtype=np.int32)
+    running={}
+    while running or any(i<len(s) for i,s in zip(state,streams,strict=True)):
+        queue = sorted((int(wake[i]),i) for i,s in enumerate(streams)
+                       if i not in running and state[i]<len(s) and wake[i]<=now)
+        start=[]
+        for _,i in queue[:batch-len(running)]:
+            running[i]=0
+            start.append((i,streams[i][state[i]].prefix))
+        if not running:
+            now = min(int(wake[i]) for i,s in enumerate(streams) if state[i]<len(s))
+            continue
+        issued=[]; end=[]
+        for i,t in sorted(running.items()):
+            call=streams[i][state[i]]
+            issued.append((i,t,*call.frames[t]))
+            if t+1==len(call.frames):
+                state[i]+=1
+                end.append((i, call.prompt))
+                wake[i]=now+gap+1
+            else:
+                running[i]+=1
+        for i,_ in end:
+            del running[i]
+        ready=set(i for _,i in queue if i not in {x for x,_ in start})
+        yield Tick(now,start,issued,end,ready)
+        now+=1
+
+
+def replay(ticks, sizes, capacity, issue, policy):
+    offsets=np.cumsum([0]+sizes,dtype=np.int32)
+    n=int(offsets[-1])
+    resident=np.zeros(n,dtype=bool)
+    real_last=np.full(n,-1,dtype=np.int32)
+    heat=np.zeros(n,dtype=np.float32)
+    repeated=np.zeros(n,dtype=bool)
+    count=np.zeros(n,dtype=np.int16)
+    seen=np.zeros(n,dtype=bool)
+    discarded=np.zeros(n,dtype=bool)
+    anchor=np.zeros(n,dtype=bool)
+    hints=np.zeros(n,dtype=np.float32)
+    prior_hints=EMPTY
+    dormant_since=np.full(len(sizes),-1,dtype=np.int32)
+    owner=np.repeat(np.arange(len(sizes),dtype=np.int32),sizes)
+    counters=np.zeros(12,dtype=np.int64)
+    lease=512 if policy=="lease512" else 256
+    is_lease="lease" in policy or policy=="ready256"
+    charge=((2*n+lease*len(sizes)*4+2047)//2048 if policy.endswith("charged") else 0)
+    half=16 if policy=="guard16" else 4
+    p95=[]
+    for event in ticks:
+        t=event.step
+        hints[prior_hints]=0
+        current_hints=[]
+        for i,prefix in event.start:
+            a,b=offsets[i:i+2]
+            k=slice(a+prefix,b)
+            resident[k]=False
+            real_last[k]=-1
+            heat[k]=0
+            repeated[k]=False
+            seen[k]=False
+            discarded[k]=False
+            count[a:b]=0
+            anchor[a:b]=False
+            dormant_since[i]=-1
+        phase0=0
+        for i,local,d,p in event.run:
+            d=d+offsets[i]
+            wanted=p[:issue]+offsets[i]
+            if len(p):
+                all_predictions=p+offsets[i]
+                hints[all_predictions]=2-np.arange(len(p),dtype=np.float32)/len(p)
+                current_hints.append(all_predictions)
+            hits=resident[d]
+            pre=wanted[~resident[wanted]]
+            used=np.intersect1d(pre,d[~hits],assume_unique=True)
+            missing=np.setdiff1d(d[~hits],used,assume_unique=True)
+            moved=np.concatenate((pre,missing))
+            counters[:7]+=(len(d),int(hits.sum()),len(missing),len(pre),len(used),
+                           int(seen[moved].sum()),int(discarded[moved].sum()))
+            if local<4:
+                counters[7:10]+=(len(d),len(moved),len(missing))
+            counters[10] += len(moved) if local>=4 else 0
+            phase0+=len(missing)
+            seen[moved]=True
+            last=real_last[d]
+            heat[d]=1+heat[d]*np.exp2((last-t)/half)
+            real_last[d]=t
+            repeated[d]=last>=0
+            count[d]+=1
+            resident[d]=True
+        p95.append(phase0)
+        prior_hints=np.concatenate(current_hints) if current_hints else EMPTY
+        for i, old_prompt in event.end:
+            a,b=offsets[i:i+2]
+            dormant_since[i]=t
+            if is_lease:
+                ids=np.flatnonzero(resident[a:a+old_prompt])+a
+                ids=ids[count[ids]>=2]
+                order=np.lexsort((ids,real_last[ids],count[ids]))
+                anchor[ids[order[-lease:]]]=True
+        pool=np.flatnonzero(resident)
+        excess=len(pool)-(capacity-charge)
+        if excess>0:
+            if policy=="lru":
+                order=np.lexsort((pool,real_last[pool]))
+            else:
+                age=t-real_last[pool]
+                value=heat[pool]*np.exp2(-age/half)
+                protected=repeated[pool] & (age<=2) & (value>=1.5)
+                if policy=="lfu4":
+                    protected[:]=False
+                else:
+                    value+=hints[pool]
+                held=anchor[pool] & (dormant_since[owner[pool]]>=0) & (t-dormant_since[owner[pool]]<=64)
+                if policy=="ready256":
+                    held &= np.isin(owner[pool],list(event.ready))
+                # Lease priority remains below the active true-reuse protection.
+                order=np.lexsort((pool,real_last[pool],value,held,protected))
+            killed=pool[order[:excess]]
+            resident[killed]=False
+            discarded[killed]=True
+            counters[11]+=len(killed)
+    assert counters[0]==counters[1]+counters[2]+counters[4]
+    names=("requests","start_hits","demand_loads","prefetch_loads","prefetch_used","repeated_loads",
+           "reload_after_eviction","first4_requests","first4_h2d","first4_demand","after4_h2d","evictions")
+    return dict(zip(names,map(int,counters),strict=True)), float(np.quantile(p95,.95)), charge
+
+
+def work(task):
+    dataset, fold, group, sessions, layer, max_steps, dialogue = task
+    streams=[[record(r,layer,max_steps,dialogue) for r in rows] for _,rows in sessions]
+    sizes=[max(x.prompt+len(x.frames) for x in calls) for calls in streams]
+    rows=[]
+    batch=min(len(sessions)-1,4)
+    # The table reports a gap in other decode steps, not a claimed tool wall time.
+    issue=0 if dialogue else 512
+    for gap in (4,32):
+        ticks=list(schedule(streams,batch,gap))
+        actual=sum(len(x.run) for x in ticks)
+        assert actual==sum(len(call.frames) for calls in streams for call in calls)
+        starts=sum(len(x.start) for x in ticks)
+        assert starts==sum(map(len,streams))
+        for cap in (2048,4096):
+            for mode in POLICIES:
+                stats, tail, charge=replay(ticks,sizes,cap*batch,issue,mode)
+                rows.append(dict(dataset=dataset,split=fold,group=group,layer=layer,gap_ticks=gap,
+                                 sessions=len(sessions),batch=batch,capacity_per_active_request=cap,
+                                 policy=mode,issue=issue,calls=starts,ticks=len(ticks),
+                                 request_steps=actual,metadata_rows=charge,p95_demand_loads=tail,**stats))
+    return rows
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--agent",required=True,type=Path)
+    p.add_argument("--dialogue",required=True,type=Path)
+    p.add_argument("--out",required=True,type=Path)
+    p.add_argument("--layers",nargs="+",default=(1,12,36),type=int)
+    p.add_argument("--steps",default=24,type=int)
+    p.add_argument("--workers",default=12,type=int)
+    cfg=p.parse_args()
+    tasks=list(cohort(cfg.agent,cfg.dialogue,cfg.layers,cfg.steps))
+    cfg.out.mkdir(exist_ok=True,parents=True)
+    rows=[]
+    with ProcessPoolExecutor(cfg.workers) as pool:
+        for i,result in enumerate(pool.map(work,tasks),1):
+            rows.extend(result)
+            print(f"{i}/{len(tasks)}",flush=True)
+    export(cfg.out/"turn-idle-residency.csv",rows)
+    save(cfg.out/"manifest.json",dict(layers=cfg.layers,captured_step_cap=cfg.steps,seed=SEED,rows=len(rows),
+         agent=str(cfg.agent.resolve()),dialogue=str(cfg.dialogue.resolve()),code_sha=digest(Path(__file__)),
+         groups={f"{d}-{f}-{g}":[n for n,_ in rows] for d,f,g,rows,*_ in tasks},
+         dataset_digest={n:digest(cfg.agent/"cohort-v2"/f"{n}-requests.jsonl") for n in ("swe","bfcl")},
+         dialogue_digest=digest(cfg.dialogue/"selection.json"),
+         commit=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip(),
+         contract="True per-call model access; artificial FIFO arrival with fixed decode-tick gaps; "
+                  "same-session exact prompt-prefix identity; no speculative use affects true heat."))
+
+
+if __name__=="__main__":
+    main()
