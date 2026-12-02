@@ -11,11 +11,13 @@ import subprocess
 import numpy as np
 
 from horizonkv_activation_cache import arrays, digest, export, jsonl, prefix_length, read_agent, save
+from horizonkv_belady import compile_belady, pack, run
 from horizonkv_packed_row import load_case, read_capture
 from horizonkv_session_budget import SEED, clean
 
 POLICIES = ("lru", "lfu4", "guard4", "guard16", "lease256", "ready256", "lease512", "lease256-charged")
 EMPTY = np.empty(0, dtype=np.int32)
+ORACLE = None
 
 
 @dataclass
@@ -214,8 +216,27 @@ def replay(ticks, sizes, capacity, issue, policy):
     return dict(zip(names,map(int,counters),strict=True)), float(np.quantile(p95,.95)), charge
 
 
+def oracle_stream(ticks, sizes, issue, preserve):
+    mappings = [np.full(n, -1, dtype=np.int32) for n in sizes]
+    next_id = 0
+    result = []
+    for tick in ticks:
+        for owner, prefix in tick.start:
+            mappings[owner][prefix if preserve else 0:] = -1
+        accessed = []
+        for owner, _, d, p in tick.run:
+            demands = np.union1d(d, p[:issue])
+            mapping = mappings[owner]
+            fresh = demands[mapping[demands] < 0]
+            mapping[fresh] = np.arange(next_id, next_id+len(fresh), dtype=np.int32)
+            next_id += len(fresh)
+            accessed.append(mapping[demands])
+        result.append(np.concatenate(accessed))
+    return pack(result, [EMPTY]*len(result))
+
+
 def work(task):
-    dataset, fold, group, sessions, layer, max_steps, dialogue = task
+    dataset, fold, group, sessions, layer, max_steps, dialogue, oracle_only = task
     streams=[[record(r,layer,max_steps,dialogue) for r in rows] for _,rows in sessions]
     sizes=[max(x.prompt+len(x.frames) for x in calls) for calls in streams]
     rows=[]
@@ -228,13 +249,22 @@ def work(task):
         assert actual==sum(len(call.frames) for calls in streams for call in calls)
         starts=sum(len(x.start) for x in ticks)
         assert starts==sum(map(len,streams))
+        common=dict(dataset=dataset,split=fold,group=group,layer=layer,gap_ticks=gap,
+                    sessions=len(sessions),batch=batch,issue=issue,calls=starts,ticks=len(ticks),
+                    request_steps=actual)
+        if oracle_only:
+            for keep in (False, True):
+                packed=oracle_stream(ticks,sizes,issue,keep)
+                for cap in (2048,4096):
+                    hits=run(ORACLE,cap*batch,packed)
+                    rows.append(dict(common,capacity_per_active_request=cap,
+                                     persistent_prefix=keep,total_h2d_rows=int(len(hits)-hits.sum())))
+            continue
         for cap in (2048,4096):
             for mode in POLICIES:
                 stats, tail, charge=replay(ticks,sizes,cap*batch,issue,mode)
-                rows.append(dict(dataset=dataset,split=fold,group=group,layer=layer,gap_ticks=gap,
-                                 sessions=len(sessions),batch=batch,capacity_per_active_request=cap,
-                                 policy=mode,issue=issue,calls=starts,ticks=len(ticks),
-                                 request_steps=actual,metadata_rows=charge,p95_demand_loads=tail,**stats))
+                rows.append(dict(common,capacity_per_active_request=cap,policy=mode,
+                                 metadata_rows=charge,p95_demand_loads=tail,**stats))
     return rows
 
 
@@ -246,15 +276,19 @@ def main():
     p.add_argument("--layers",nargs="+",default=(1,12,36),type=int)
     p.add_argument("--steps",default=24,type=int)
     p.add_argument("--workers",default=12,type=int)
+    p.add_argument("--oracle-only",action="store_true")
     cfg=p.parse_args()
-    tasks=list(cohort(cfg.agent,cfg.dialogue,cfg.layers,cfg.steps))
+    tasks=[task+(cfg.oracle_only,) for task in cohort(cfg.agent,cfg.dialogue,cfg.layers,cfg.steps)]
     cfg.out.mkdir(exist_ok=True,parents=True)
+    global ORACLE
+    if cfg.oracle_only:
+        ORACLE=compile_belady(cfg.out)
     rows=[]
     with ProcessPoolExecutor(cfg.workers) as pool:
         for i,result in enumerate(pool.map(work,tasks),1):
             rows.extend(result)
             print(f"{i}/{len(tasks)}",flush=True)
-    export(cfg.out/"turn-idle-residency.csv",rows)
+    export(cfg.out/("turn-idle-oracle.csv" if cfg.oracle_only else "turn-idle-residency.csv"),rows)
     save(cfg.out/"manifest.json",dict(layers=cfg.layers,captured_step_cap=cfg.steps,seed=SEED,rows=len(rows),
          agent=str(cfg.agent.resolve()),dialogue=str(cfg.dialogue.resolve()),code_sha=digest(Path(__file__)),
          groups={f"{d}-{f}-{g}":[n for n,_ in rows] for d,f,g,rows,*_ in tasks},
