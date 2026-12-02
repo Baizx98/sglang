@@ -1,0 +1,198 @@
+"""Replay one physical Main KV identity per shared prefix and model layer."""
+import argparse
+from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
+from itertools import chain
+from pathlib import Path
+import subprocess
+
+import numpy as np
+
+from horizonkv_activation_cache import digest, export, jsonl, save
+from horizonkv_layer_budget import load_native
+
+LAYERS = (1, 8, 16, 24, 36, 47)
+CAPACITIES = (1024, 2048, 4096)
+ISSUES = (0, 512)
+BATCH = 4
+BYTES = 2048
+
+
+def common(a, b):
+    return next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+
+
+def read_inputs(root):
+    chunks = {(r["request_id"], r["target_layer_id"]): root / "events" / r["file"]
+              for r in jsonl(root / "events/manifest.jsonl")}
+    cohorts = defaultdict(list)
+    for r in jsonl(root / "requests.jsonl"):
+        assert len(r["input_ids"]) == r["prompt_tokens"]
+        r["steps"] = 64
+        r["chunks"] = {l: chunks[r["rid"], l] for l in LAYERS}
+        cohorts[r["dataset"], r["split"], r["length_bucket_upper"]].append(r)
+    return cohorts
+
+
+def group_cases(cohorts, split, smoke=False):
+    for (dataset, fold, length), records in sorted(cohorts.items()):
+        if fold != split:
+            continue
+        # Lexicographic order makes the longest common prefix of any
+        # consecutive group equal to that of its first and last requests.
+        # Form cohorts using input tokens only, before reading the access traces.
+        distinct = {r["input_ids_sha256"]: r for r in records}
+        rows = sorted(distinct.values(), key=lambda r: (r["input_ids"], r["rid"]))
+        index = 0
+        while len(rows) >= BATCH:
+            offset = max(range(len(rows) - BATCH + 1),
+                         key=lambda i: common(rows[i]["input_ids"], rows[i + BATCH - 1]["input_ids"]))
+            group = rows[offset:offset + BATCH]
+            del rows[offset:offset + BATCH]
+            name = f"{dataset}-{length}-{index:02}"
+            yield name, dataset, fold, length, group
+            index += 1
+            if smoke:
+                return
+
+
+def map_ids(records):
+    maps = []
+    bases = np.cumsum([0] + [r["prompt_tokens"] + r["steps"] for r in records])
+    share_len = []
+    physical = np.arange(bases[-1], dtype=np.int32)
+    for i, (start, stop) in enumerate(zip(bases[:-1], bases[1:], strict=True)):
+        ids = physical[start:stop].copy()
+        a = records[i]["input_ids"]
+        # This experiment represents branches in one already-authorized prefix
+        # namespace, using the same model, positions and original prefix state.
+        # Share complete 64-row host pages; suffix pages remain private.
+        candidates = [(common(a, records[j]["input_ids"]) // 64 * 64, j)
+                      for j in range(i)]
+        length, owner = max(candidates, default=(0, -1))
+        if length:
+            ids[:length] = maps[owner][:length]
+        share_len.append(length)
+        maps.append(ids)
+    all_common = min(common(records[0]["input_ids"], r["input_ids"]) for r in records[1:])
+    return bases, np.concatenate(maps), all_common, int(sum(share_len))
+
+
+class Retain:
+    def __init__(self, size, cap, mode):
+        self.capacity = cap
+        self.mode = mode
+        self.resident = np.empty(0, dtype=np.int32)
+        self.last = np.full(size, -1, dtype=np.int16)
+        self.heat = np.zeros(size, dtype=np.float64)
+
+    def commit(self, demand, t):
+        self.last[demand] = t
+        self.heat[demand] += 2 ** (t / 4)
+        pool = np.union1d(self.resident, demand)
+        if len(pool) > self.capacity:
+            if self.mode == "lfu4":
+                order = np.lexsort((pool, self.last[pool], self.heat[pool]))
+            else:
+                order = np.lexsort((pool, self.last[pool]))
+            pool = pool[order[-self.capacity:]]
+        self.resident = pool
+
+
+def simulate(exact, predicted, canonical, cap, policy, issue, scope):
+    cache = Retain(len(canonical), cap, policy)
+    logical_requests = hit = h2d_p = h2d_d = 0
+    collapsed_requests = compressed_p = compressed_d = ghost_p = ghost_d = 0
+    identity = canonical if scope == "shared" else np.arange(len(canonical), dtype=np.int32)
+    for t, (raw, guesses) in enumerate(zip(exact, predicted, strict=True)):
+        d = identity[raw]
+        logical_requests += len(d)
+        collapsed_requests += len(np.unique(canonical[raw]))
+        hit += np.count_nonzero(np.isin(d, cache.resident))
+        d = np.unique(d)
+        if issue:
+            # Identical issued Top-M prefix for each logical request.
+            p = np.unique(identity[np.concatenate([x[:issue] for x in guesses])])
+        else:
+            p = np.empty(0, dtype=np.int32)
+        p_absent = np.setdiff1d(p, cache.resident, assume_unique=True)
+        available = np.union1d(cache.resident, p_absent)
+        d_absent = np.setdiff1d(d, available, assume_unique=True)
+        h2d_p += len(p_absent)
+        h2d_d += len(d_absent)
+        if scope == "private":
+            # Same-step duplicate DMA alone. Private copies are still charged
+            # against the resident capacity and their own policy is unchanged.
+            p_merged = np.unique(canonical[p_absent])
+            d_merged = np.setdiff1d(np.unique(canonical[d_absent]), p_merged, assume_unique=True)
+            compressed_p += len(p_merged)
+            compressed_d += len(d_merged)
+            # Stronger conservative reference: consult all already-resident
+            # aliases, but keep the original private cache admission/occupancy.
+            known = np.unique(canonical[cache.resident])
+            p_borrowed = np.setdiff1d(p_merged, known, assume_unique=True)
+            d_borrowed = np.setdiff1d(d_merged, known, assume_unique=True)
+            ghost_p += len(p_borrowed)
+            ghost_d += len(d_borrowed)
+        cache.commit(d, t)
+    rows = [(scope, h2d_p, h2d_d)]
+    if scope == "private":
+        rows += [("dma-coalesced", compressed_p, compressed_d), ("borrow-resident", ghost_p, ghost_d)]
+    return [dict(scope=kind, policy=policy, capacity_per_request=cap // BATCH, issue=issue,
+                 requests=logical_requests, unique_within_step=collapsed_requests,
+                 private_or_shared_start_hits=hit, prefetch_loads=pre,
+                 demand_loads=needed, bytes_per_row=BYTES) for kind, pre, needed in rows]
+
+
+def worker(task):
+    (name, dataset, fold, length, records), layer = task
+    bases, aliases, all_common, saved_rows = map_ids(records)
+    packs = [load_native(r, layer)[:2] for r in records]
+    d = [np.concatenate([x + start for x, start in zip(rows, bases[:-1], strict=True)])
+         for rows in zip(*(p[0] for p in packs), strict=True)]
+    p = [tuple(x + start for x, start in zip(rows, bases[:-1], strict=True))
+         for rows in zip(*(p[1] for p in packs), strict=True)]
+    rows = []
+    for cap in CAPACITIES:
+        for issue in ISSUES:
+            for replacement in ("lru", "lfu4"):
+                for scope in ("private", "shared"):
+                    rows.extend(simulate(d, p, aliases, cap * BATCH, replacement, issue, scope))
+    return [dict(unit=name, dataset=dataset, split=fold, length_bucket=length,
+                 layer=layer, common_prompt_tokens=all_common, dedup_prompt_rows=saved_rows,
+                 min_prompt_tokens=min(r["prompt_tokens"] for r in records)) | r for r in rows]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--workers", type=int, default=24)
+    parser.add_argument("--split", default="test")
+    parser.add_argument("--smoke", action="store_true")
+    cfg = parser.parse_args()
+    source, out = cfg.source.resolve(), cfg.out.resolve()
+    out.mkdir(exist_ok=True, parents=True)
+    cases = list(group_cases(read_inputs(source), cfg.split, cfg.smoke))
+    manifest = [dict(unit=name, dataset=dataset, split=split, length_bucket=length,
+                     request_ids=[r["rid"] for r in rs], case_ids=[r["case_id"] for r in rs],
+                     input_hashes=[r["input_ids_sha256"] for r in rs])
+                for name, dataset, split, length, rs in cases]
+    tasks = [(case, l) for case in cases for l in (LAYERS[:1] if cfg.smoke else LAYERS)]
+    print(f"{len(cases)} distinct four-request cohorts, {len(tasks)} layer cases", flush=True)
+    with ProcessPoolExecutor(max_workers=cfg.workers) as pool:
+        rows = list(chain.from_iterable(pool.map(worker, tasks)))
+    export(out / "shared-prefix-by-layer.csv", rows)
+    save(out / "manifest.json", dict(
+        source=str(source), code_sha256=digest(Path(__file__)),
+        input_sha256={f: digest(source / f) for f in ("requests.jsonl", "events/manifest.jsonl")},
+        commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+        cohorts=manifest, capacities=CAPACITIES, issues=ISSUES, layers=LAYERS,
+        batch=BATCH, alignment_rows=64, smoke=cfg.smoke, rows=len(rows),
+        contract="Distinct actual prompts grouped by matching input prefix; synchronized replay "
+                 "of recorded steps; physical aliases model established prefix-cache identity."))
+    print(out, flush=True)
+
+
+if __name__ == "__main__":
+    main()
