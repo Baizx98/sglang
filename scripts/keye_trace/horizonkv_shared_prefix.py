@@ -119,6 +119,7 @@ def simulate(exact, predicted, canonical, cap, policy, issue, scope):
     cache = Retain(len(canonical), cap, policy)
     logical_requests = hit = h2d_p = h2d_d = 0
     collapsed_requests = compressed_p = compressed_d = ghost_p = ghost_d = 0
+    repeated_p = repeated_d = 0
     identity = canonical if scope == "shared" else np.arange(len(canonical), dtype=np.int32)
     for t, (raw, guesses) in enumerate(zip(exact, predicted, strict=True)):
         d = identity[raw]
@@ -128,9 +129,10 @@ def simulate(exact, predicted, canonical, cap, policy, issue, scope):
         d = np.unique(d)
         if issue:
             # Identical issued Top-M prefix for each logical request.
-            p = np.unique(identity[np.concatenate([x[:issue] for x in guesses])])
+            pred = identity[np.concatenate([x[:issue] for x in guesses])]
         else:
-            p = np.empty(0, dtype=np.int32)
+            pred = np.empty(0, dtype=np.int32)
+        p = np.unique(pred)
         p_absent = np.setdiff1d(p, cache.resident, assume_unique=True)
         available = np.union1d(cache.resident, p_absent)
         d_absent = np.setdiff1d(d, available, assume_unique=True)
@@ -150,10 +152,17 @@ def simulate(exact, predicted, canonical, cap, policy, issue, scope):
             d_borrowed = np.setdiff1d(d_merged, known, assume_unique=True)
             ghost_p += len(p_borrowed)
             ghost_d += len(d_borrowed)
+        else:
+            # HostLayer already uses a canonical resident directory. Its
+            # scatter gather still stages each occurrence of a physical miss.
+            repeated_p += np.count_nonzero(np.isin(pred, p_absent))
+            repeated_d += np.count_nonzero(np.isin(identity[raw], d_absent))
         cache.commit(d, t)
     rows = [(scope, h2d_p, h2d_d)]
     if scope == "private":
         rows += [("dma-coalesced", compressed_p, compressed_d), ("borrow-resident", ghost_p, ghost_d)]
+    else:
+        rows.append(("canonical-duplicate-dma", repeated_p, repeated_d))
     return [dict(scope=kind, policy=policy, capacity_per_request=cap // BATCH, issue=issue,
                  requests=logical_requests, unique_within_step=collapsed_requests,
                  private_or_shared_start_hits=hit, prefetch_loads=pre,
