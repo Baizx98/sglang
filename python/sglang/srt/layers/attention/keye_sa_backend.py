@@ -344,6 +344,9 @@ class KeyeSparseAttnBackend(AttentionBackend):
                         or args.enable_hisparse or args.speculative_algorithm is not None
                         or hasattr(model_runner.token_to_kv_pool.horizon_store, "studies")):
                     raise ValueError("Horizon host prefix sharing requires the opt-in plain radix path")
+            if (model_runner.token_to_kv_pool.horizon_store.prefetch_width
+                    and not args.disable_overlap_schedule):
+                raise ValueError("Canonical Keye prefetch uses one ordered Decode schedule per stage")
         self.use_sm80_dsa = _use_sm80_dsa
         self.sm80_workspace = KeyeDSAWorkspace() if self.use_sm80_dsa else None
         if self.use_sm80_dsa:

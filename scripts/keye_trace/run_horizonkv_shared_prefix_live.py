@@ -65,6 +65,7 @@ def launch(root, mode, cfg, waves):
         KEYE_HORIZON_STORAGE="lru", KEYE_HORIZON_HOST_RADIX="1",
         KEYE_HORIZON_CACHE_TOKENS=str(cfg.capacity * BATCH),
         KEYE_HORIZON_COMPACT_BATCH_KV="1" if mode == "compact" else "0",
+        KEYE_HORIZON_CANONICAL_PREFETCH_WIDTH=str(cfg.prefetch_width),
         KEYE_HORIZON_PROBE_DIR=str(root / "probe"), KEYE_HORIZON_RID_PREFIX=PREFIX,
         KEYE_HORIZON_SELECTION_PREFIX=PREFIX, KEYE_HORIZON_SAVE_SET_STEPS="0",
         KEYE_SM80_PREFILL_SCORE_CHUNK="64", OMP_NUM_THREADS="4", OPENBLAS_NUM_THREADS="4",
@@ -137,7 +138,7 @@ def launch(root, mode, cfg, waves):
                 server.wait()
 
 
-def summarize(root, waves, steps):
+def summarize(root, waves, steps, prefetch_width):
     per_mode = {}
     for mode in MODES:
         frames = defaultdict(dict)
@@ -158,15 +159,24 @@ def summarize(root, waves, steps):
     for (layer, key), a in left.items():
         b = right[layer, key]
         assert a["topk_by_request"] == b["topk_by_request"], (layer, key)
+        assert a.get("prefetch_candidates") == b.get("prefetch_candidates"), (layer, key)
+        if prefetch_width and layer:
+            assert set(a["prefetch_candidates"]) == set(a["request_ids"])
+        else:
+            assert a.get("prefetch_candidates") is None
         for f in ("logical_selected", "physical_selected", "main_row_bytes"):
             assert a[f] == b[f], (layer, key, f)
         assert a["miss_copies"] >= b["miss_copies"]
+        assert a.get("prefetch_copies", 0) >= b.get("prefetch_copies", 0)
         win = key[0][0].split("__")[1]
         assert all(rid.split("__")[1] == win for rid, _ in key)
         windows[win].append(dict(wave=win, layer=layer,
                 batch=len(key), max_step=max(t for _, t in key),
                 logical_rows=a["logical_selected"], physical_rows=a["physical_selected"],
                 original_miss_copies=a["miss_copies"], compact_miss_copies=b["miss_copies"],
+                original_prefetch_copies=a.get("prefetch_copies", 0),
+                compact_prefetch_copies=b.get("prefetch_copies", 0),
+                prefetch_candidates_verified=(a.get("prefetch_candidates") is not None),
                 original_staged_rows=a["staged_rows"], compact_staged_rows=b["staged_rows"],
                 bytes_per_row=a["main_row_bytes"]))
     for w in waves:
@@ -184,6 +194,7 @@ def summarize(root, waves, steps):
             assert all(r["physical_rows"] == r["logical_rows"] for r in group)
     export(root / "live-by-frame.csv", [r for records in windows.values() for r in records])
     save(root / "audit.json", dict(steps=steps, layers=48, modes=MODES, model_outputs_equal=True,
+         prefetch_width=prefetch_width, prefetch_candidate_identity_verified=bool(prefetch_width),
          token_logprobs_equal=True, exact_topk_equal=True,
          waves={w["name"]: dict(aligned_prefix=w["aligned_prefix"],
                 matched_batches=len(windows[w["name"]]),
@@ -198,13 +209,14 @@ def main():
     p.add_argument("--port", type=int, default=31391)
     p.add_argument("--capacity", type=int, default=2048)
     p.add_argument("--steps", type=int, default=12)
+    p.add_argument("--prefetch-width", type=int, choices=(0, 512), default=0)
     p.add_argument("--mode", choices=(*MODES, "both", "audit"), default="both")
     cfg = p.parse_args()
     cfg.out = cfg.out.resolve()
     cfg.out.mkdir(exist_ok=True, parents=True)
     waves = make_waves(cfg.requests.resolve())
     save(cfg.out / "frozen.json", dict(input_sha256=digest(cfg.requests), seed=SEED,
-         capacity=cfg.capacity, steps=cfg.steps, waves=[
+         capacity=cfg.capacity, steps=cfg.steps, prefetch_width=cfg.prefetch_width, waves=[
             w | {"requests": [{k: v for k, v in r.items() if k != "input_ids"}
                               for r in w["requests"]]} for w in waves]))
     modes = MODES if cfg.mode == "both" else () if cfg.mode == "audit" else (cfg.mode,)
@@ -212,7 +224,7 @@ def main():
         launch(cfg.out / mode, mode, cfg, waves)
     if all(all((cfg.out / mode / f"response-{w['name']}.json").exists() for w in waves)
            for mode in MODES):
-        summarize(cfg.out, waves, cfg.steps)
+        summarize(cfg.out, waves, cfg.steps, cfg.prefetch_width)
     print(cfg.out, flush=True)
 
 

@@ -218,13 +218,17 @@ class HostLayer:
         self.hot_v = torch.empty_like(self.hot_k)
         self.resident = OrderedDict()  # physical pool slot -> hot-buffer slot
         self.free = deque(range(capacity))
+        self.pending = None
 
     def write(self, slots, k, v):
+        ids = slots.tolist()
+        if self.pending is not None and any(token in self.pending.ids for token in ids):
+            raise RuntimeError("A new KV write conflicts with in-flight historical prefetch")
         # CPU destination cannot be consumed until D2H finishes. Include this
         # synchronous writeback in the real decode path, not outside timing.
         self.k[slots] = k.reshape_as(self.k[slots]).cpu()
         self.v[slots] = v.reshape_as(self.v[slots]).cpu()
-        for token in slots.tolist():
+        for token in ids:
             hot = self.resident.pop(token, None)
             if hot is not None:
                 self.free.append(hot)
@@ -242,6 +246,9 @@ class HostLayer:
         valid = flat >= 0
         selected = flat[valid].tolist()
         remapped = None
+        pending = self.pending
+        self.pending = None
+        prefetched = pending.ids if pending is not None else {}
         with span(batch, layer_id, "kv_lookup_host"):
             if (os.getenv("KEYE_HORIZON_COMPACT_BATCH_KV") == "1"
                     and len(set(selected)) < len(selected)):
@@ -262,14 +269,15 @@ class HostLayer:
                 from .capacity_trace import observe_hits
 
                 observe_hits(batch, layer_id, slots, hits)
+            flat_ids = flat.tolist()
             miss_positions = [
                 i
-                for i, token in enumerate(flat.tolist())
-                if token >= 0 and token not in hits
+                for i, token in enumerate(flat_ids)
+                if token >= 0 and token not in hits and token not in prefetched
             ]
             hit_positions = [
                 i
-                for i, token in enumerate(flat.tolist())
+                for i, token in enumerate(flat_ids)
                 if token >= 0 and token in hits
             ]
             shape = (flat.numel(), *self.k.shape[1:])
@@ -278,7 +286,7 @@ class HostLayer:
             if hit_positions:
                 output_rows = torch.tensor(hit_positions, device=self.device)
                 hot_rows = torch.tensor(
-                    [hits[int(flat[i])] for i in hit_positions], device=self.device
+                    [hits[flat_ids[i]] for i in hit_positions], device=self.device
                 )
                 stage_k[output_rows] = self.hot_k[hot_rows]
                 stage_v[output_rows] = self.hot_v[hot_rows]
@@ -295,6 +303,15 @@ class HostLayer:
             output_rows = torch.tensor(
                 miss_positions, dtype=torch.long, device=self.device
             )
+        if pending is not None and pending.copies:
+            with span(batch, layer_id, "kv_prefetch_join"):
+                pending.wait_on_current_stream()
+                pairs = [(i, prefetched[token]) for i, token in enumerate(flat_ids) if
+                         token in prefetched and token not in hits]
+                if pairs:
+                    destinations, sources = torch.tensor(pairs, device=self.device).unbind(1)
+                    stage_k[destinations] = pending.k[sources]
+                    stage_v[destinations] = pending.v[sources]
         row_bytes = self.k[0].numel() * self.k.element_size() * 2
         with span(batch, layer_id, "kv_h2d", bytes=len(miss_positions) * row_bytes):
             if miss_positions:
@@ -308,7 +325,7 @@ class HostLayer:
                     if token in self.resident:
                         self.resident.move_to_end(token)
                 source_rows = {
-                    int(token): i for i, token in enumerate(flat.tolist()) if token >= 0
+                    int(token): i for i, token in enumerate(flat_ids) if token >= 0
                 }
                 updates = {}
                 for token in sorted(set(selected) - set(hits)):
@@ -340,6 +357,8 @@ class HostLayer:
                 "logical_selected": len(selected),
                 "physical_selected": len(set(selected)),
                 "miss_copies": len(miss_positions),
+                "prefetch_copies": pending.copies if pending is not None else 0,
+                "prefetch_candidates": pending.candidate_sha256 if pending is not None else None,
                 "staged_rows": flat.numel(),
                 "main_row_bytes": row_bytes,
                 "topk_by_request": {
@@ -430,6 +449,13 @@ class HostStore:
         ]
         self.start_layer = pool.start_layer
         self.device = pool.device
+        self.prefetch_width = int(os.getenv("KEYE_HORIZON_CANONICAL_PREFETCH_WIDTH", "0"))
+        if not 0 <= self.prefetch_width <= 3071:
+            raise ValueError("Canonical Keye prefetch width must be between 0 and 3071")
+        if self.prefetch_width:
+            if ab:
+                raise ValueError("Canonical prefetch uses the shared HostLayer cache")
+            self.prefetch_stream = torch.cuda.Stream(device=self.device)
         if ab:
             from .eviction_study import LayerStudy
 
