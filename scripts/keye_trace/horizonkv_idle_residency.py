@@ -317,7 +317,7 @@ def future_use(ticks, offsets, issue):
 
 
 def replay(ticks, sizes, capacity, issue, policy, audit=None, max_active=None, horizon=None,
-           observe_commit=None):
+           observe_commit=None, active_through_commit=False):
     offsets=np.cumsum([0]+sizes,dtype=np.int32)
     n=int(offsets[-1])
     resident=np.zeros(n,dtype=bool)
@@ -567,6 +567,10 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None, max_active=None, h
                     unavailable=dormant_since[owners]>=0
                     if policy!="sleep-lru-no-ready":
                         unavailable &= ~np.isin(owners,list(event.ready))
+                    if active_through_commit and event.end:
+                        # In the live scheduler, the cache commits before
+                        # this batch's sampled request completions are known.
+                        unavailable &= ~np.isin(owners, [i for i, _ in event.end])
                     if policy=="sleep-lru-grace":
                         unavailable &= t-dormant_since[owners]>=4
                     if guard:
