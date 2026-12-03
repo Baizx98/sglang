@@ -19,7 +19,7 @@ PREFIX = "turnlive__"
 OWNERS = ((0,1,2,3),(2,3,4,5),(0,1,4,5))*2
 
 
-def waves(source):
+def waves(source, steps, tail_steps):
     sessions=defaultdict(list)
     for item in jsonl(source):
         if item["split"]=="test" and item["dataset"]=="SWE-bench Verified":
@@ -29,10 +29,11 @@ def waves(source):
     schedule=[]
     for i,owners in enumerate(OWNERS):
         requests=[]
-        for owner in owners:
+        for position,owner in enumerate(owners):
             row=next(orders[owner])
             requests.append(dict(rid=f"{PREFIX}{owner}__{row['turn']}",owner=owner,
                  input_ids=row["input_ids"],prompt_tokens=row["prompt_tokens"],
+                 decode_steps=steps+(tail_steps if position>=2 else 0),
                  source_rid=row["source_rid"],sha256=row["input_sha256"]))
         schedule.append(requests)
     assert all(next(it,None) is None for it in orders)
@@ -54,7 +55,7 @@ def launch(root, mode, cfg, schedule):
         SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION="false")
     if cfg.device_cache:
         opts.update(KEYE_HORIZON_TURN_GPU="1",KEYE_HORIZON_TURN_BATCH="4",
-                    KEYE_HORIZON_TURN_TICKS=str(24*cfg.steps+1))
+                    KEYE_HORIZON_TURN_TICKS=str(sum(r["decode_steps"] for w in schedule for r in w)+1))
     env.update(opts)
     cmd=[sys.executable,"-m","sglang.launch_server","--model-path",
          "/Tan/model/Keye-VL-2.0-30B-A3B","--trust-remote-code","--host","127.0.0.1",
@@ -92,13 +93,15 @@ def launch(root, mode, cfg, schedule):
                                          reused_tokens=prior["meta_info"]["cached_tokens"]))
                 save(root/f"prepared-{wave}.json",prepared)
             response=post(url+"/generate",dict(input_ids=[r["input_ids"] for r in requests],
-                rid=[r["rid"] for r in requests],sampling_params=dict(temperature=0,
-                    max_new_tokens=cfg.steps+1,ignore_eos=True),stream=False,return_logprob=True))
+                rid=[r["rid"] for r in requests],sampling_params=[
+                    dict(temperature=0,max_new_tokens=r["decode_steps"]+1,ignore_eos=True)
+                    for r in requests],stream=False,return_logprob=True))
             assert len(response)==len(requests)
-            assert all(len(r["output_ids"])==cfg.steps+1 for r in response)
+            assert all(len(r["output_ids"])==req["decode_steps"]+1
+                       for r,req in zip(response,requests,strict=True))
             save(root/f"response-{wave}.json",response)
             print(mode,wave,"cached",[r["meta_info"].get("cached_tokens") for r in response],flush=True)
-        goal=sum(map(len,schedule))*48*cfg.steps
+        goal=48*sum(r["decode_steps"] for wave in schedule for r in wave)
         for _ in range(100):
             path=root/"probe/probe_rank_00.jsonl"
             rows=list(jsonl(path)) if path.exists() else []
@@ -129,7 +132,7 @@ def data(path):
     return rows,timings
 
 
-def audit(root, schedule, steps):
+def audit(root, schedule):
     by_wave={r["rid"]:wave for wave,g in enumerate(schedule) for r in g}
     for wave,_ in enumerate(schedule):
         a,b=(json.loads((root/m/f"response-{wave}.json").read_text()) for m in MODES)
@@ -152,14 +155,15 @@ def audit(root, schedule, steps):
             lru_demand=a["miss_copies"],pause_demand=b["miss_copies"],
             lru_prefetch=a["prefetch_copies"],pause_prefetch=b["prefetch_copies"],
             logical_rows=a["logical_selected"],physical_rows=a["physical_selected"],row_bytes=a["main_row_bytes"]))
-    assert sum(r["batch"] for r in rows)==sum(map(len,schedule))*steps*48
+    steps=sum(r["decode_steps"] for wave in schedule for r in wave)
+    assert sum(r["batch"] for r in rows)==steps*48
     for key,a in lt.items():
         b=rt[key]
         times.append(dict(wave=by_wave[key[0][0]],batch=len(key),max_step=max(s for _,s in key),
                           lru_model_ms=a["cuda_stream_span_ms"],pause_model_ms=b["cuda_stream_span_ms"]))
     export(root/"live-traffic.csv",rows)
     export(root/"live-timing.csv",times)
-    save(root/"audit.json",dict(steps=steps,waves=len(schedule),requests=sum(map(len,schedule)),
+    save(root/"audit.json",dict(request_steps=steps,waves=len(schedule),requests=sum(map(len,schedule)),
         matched_layer_batches=len(rows),matched_model_steps=len(times),fixed_prefetch=512,
         same_all_target_selection=True,same_logits_for_generated_tokens=True,
         same_cached_prefix_counts=True,hardware="single A6000, CPU-offloaded weights",
@@ -173,6 +177,8 @@ def main():
     p.add_argument("--port",type=int,default=31414)
     p.add_argument("--capacity",type=int,default=2048)
     p.add_argument("--steps",type=int,default=8)
+    p.add_argument("--tail-steps",type=int,default=0,
+                   help="Give two requests per wave extra Decode steps after the other two finish")
     p.add_argument("--device-cache",action="store_true",help="Use live GPU lookup, ranking and row copies")
     p.add_argument("--prime",action="store_true",
                    help="Prefill all but the final page before timing each distinct four-request wave")
@@ -181,14 +187,16 @@ def main():
     cfg.out=cfg.out.resolve()
     cfg.out.mkdir(exist_ok=True,parents=True)
     source=cfg.capture/"requests.jsonl"
-    schedule=waves(source)
+    if cfg.steps<1 or cfg.tail_steps<0:
+        p.error("steps must be positive and tail steps nonnegative")
+    schedule=waves(source,cfg.steps,cfg.tail_steps)
     save(cfg.out/"frozen.json",dict(seed=SEED,source=digest(source),capacity=cfg.capacity,steps=cfg.steps,
-        prime=cfg.prime,device_cache=cfg.device_cache,
+        tail_steps=cfg.tail_steps,prime=cfg.prime,device_cache=cfg.device_cache,
         waves=[[{k:v for k,v in r.items() if k!="input_ids"} for r in w] for w in schedule]))
     for mode in MODES if cfg.mode=="both" else (() if cfg.mode=="audit" else (cfg.mode,)):
         launch(cfg.out/mode,mode,cfg,schedule)
     if all((cfg.out/m/f"response-{len(schedule)-1}.json").exists() for m in MODES):
-        audit(cfg.out,schedule,cfg.steps)
+        audit(cfg.out,schedule)
 
 
 if __name__=="__main__":
