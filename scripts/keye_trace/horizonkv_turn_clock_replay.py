@@ -11,7 +11,8 @@ import numpy as np
 import torch
 
 from horizonkv_activation_cache import digest, export, jsonl, prefix_length, save
-from horizonkv_idle_residency import Call, occupied_window, replay, schedule
+from horizonkv_belady import compile_belady, run
+from horizonkv_idle_residency import Call, occupied_window, oracle_stream, replay, schedule
 
 
 POLICIES = ("lru", "lfu4", "guard4", "guard16", "sleep-lru")
@@ -59,6 +60,8 @@ def main():
     parser.add_argument("--layers", nargs="+", type=int, default=(1, 12, 24, 36, 47))
     parser.add_argument("--steps", type=int, required=True)
     parser.add_argument("--capacity", type=int, required=True, help="Effective persistent row capacity")
+    parser.add_argument("--opportunity", action="store_true",
+                        help="Measure reuse horizons and candidate-admission limits on the decode clock")
     cfg = parser.parse_args()
     assert cfg.steps > 0 and cfg.capacity > 0
     sessions = cohort(cfg.capture)
@@ -72,6 +75,8 @@ def main():
         assert key not in paths
         paths[key] = path
     batch = min(len(sessions)-1, 4)
+    cfg.out.mkdir(parents=True, exist_ok=True)
+    belady = compile_belady(cfg.out) if cfg.opportunity else None
     results = []
     for layer in cfg.layers:
         streams = [[read_call(paths, row, layer, cfg.steps) for row in group] for group in sessions]
@@ -79,16 +84,38 @@ def main():
         full = list(schedule(streams, batch, "mixed"))
         assert sum(len(tick.run) for tick in full) == cfg.steps * sum(map(len, sessions))
         for window, ticks in (("full", full), ("occupied", list(occupied_window(full, streams)))):
-            for clock, frames in (("admission", ticks),
-                                  ("decode", [replace(tick, step=i) for i, tick in enumerate(ticks)])):
-                for policy in POLICIES:
+            first_row = len(results)
+            decode = [replace(tick, step=i) for i, tick in enumerate(ticks)]
+            clocks = (("decode", decode),) if cfg.opportunity else (("admission", ticks), ("decode", decode))
+            policies = (*POLICIES, "ttl4", "ttl16", "ttl32", "segmented-50", "segmented-75") if cfg.opportunity else POLICIES
+            for clock, frames in clocks:
+                for policy in policies:
                     for active in ((False, True) if policy == "sleep-lru" else (False,)):
                         counts, _, charge = replay(frames, sizes, cfg.capacity, PREFETCH, policy,
                                                    active_through_commit=active)
-                        assert not charge
                         results.append(dict(dataset=dataset, layer=layer, window=window, clock=clock,
                             active_through_commit=int(active), batch=batch, steps=cfg.steps,
-                            capacity=cfg.capacity, policy=policy, ticks=len(frames), **counts))
+                            capacity=cfg.capacity, policy=policy, ticks=len(frames), metadata_rows=charge, **counts))
+            if cfg.opportunity:
+                packed = oracle_stream(decode, sizes, PREFETCH, preserve=True)
+                hits = run(belady, cfg.capacity, packed)
+                floor = int(hits.size-hits.sum())
+                compulsory = len(np.unique(packed[1][1]))
+                for horizon in (1, 4, 16, len(decode)):
+                    for admit in (False, True):
+                        counts, _, charge = replay(decode, sizes, cfg.capacity, PREFETCH,
+                                                   "lru", horizon=horizon, oracle_admit_prefetch=admit)
+                        assert not charge
+                        total = counts["demand_loads"] + counts["prefetch_loads"]
+                        assert total >= floor >= compulsory
+                        if admit and horizon == len(decode):
+                            assert total == floor
+                        admission = "loaded" if admit else "consumed"
+                        results.append(dict(dataset=dataset, layer=layer, window=window, clock="decode",
+                            active_through_commit=0, batch=batch, steps=cfg.steps, capacity=cfg.capacity,
+                            policy=f"oracle-{admission}-{horizon}", ticks=len(decode), metadata_rows=0, **counts))
+                for row in results[first_row:]:
+                    row.update(compulsory_rows=compulsory, belady_rows=floor)
         print(f"{dataset}, layer {layer}", flush=True)
     cfg.out.mkdir(parents=True, exist_ok=True)
     export(cfg.out / "clock-ablation.csv", results)
@@ -96,7 +123,7 @@ def main():
         capacity=cfg.capacity, layers=cfg.layers, rows=len(results), cohort_digest=digest(cfg.capture/"requests.jsonl"),
         prefixes_digest=digest(cfg.capture/"prefix-counts.json"), rows_per_layer=cfg.capacity,
         source_commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-        source_digest=digest(Path(__file__)), prefetch=PREFETCH,
+        source_digest=digest(Path(__file__)), prefetch=PREFETCH, opportunity=cfg.opportunity,
         contract="Native lists isolated by session and replayed with fixed admissions. Within-session Radix prefix bounds."))
 
 

@@ -317,7 +317,7 @@ def future_use(ticks, offsets, issue):
 
 
 def replay(ticks, sizes, capacity, issue, policy, audit=None, max_active=None, horizon=None,
-           observe_commit=None, active_through_commit=False):
+           observe_commit=None, active_through_commit=False, oracle_admit_prefetch=True):
     offsets=np.cumsum([0]+sizes,dtype=np.int32)
     n=int(offsets[-1])
     resident=np.zeros(n,dtype=bool)
@@ -365,6 +365,8 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None, max_active=None, h
         budget_meta=2*n+lease*len(sizes)*4
     elif policy in ("turn-guard-charged","turn-early-expire-charged"):
         budget_meta=3*n
+    elif policy.startswith("segmented-"):
+        budget_meta=2*n
     elif bitmap is not None:
         budget_meta=bitmap.budget_bytes
     if feedback is not None:
@@ -473,7 +475,8 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None, max_active=None, h
         if horizon is not None:
             accessed,next_use=oracle_frames[frame]
             oracle_next[accessed]=next_use
-            resident[accessed[next_use-t<=horizon]]=True
+            if oracle_admit_prefetch:
+                resident[accessed[next_use-t<=horizon]]=True
         last_tick=t
         p95.append(phase0)
         prior_hints=np.concatenate(current_hints) if current_hints else EMPTY
@@ -490,6 +493,13 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None, max_active=None, h
         if excess>0:
             if policy=="lru":
                 order=np.lexsort((pool,real_last[pool]))
+            elif policy.startswith("segmented-"):
+                recent = np.lexsort((pool, real_last[pool]))
+                protected_limit = (capacity-charge) * int(policy.rsplit("-", 1)[1]) // 100
+                repeated_access = recent[count[pool[recent]] >= 2]
+                protected = np.zeros(len(pool), dtype=bool)
+                protected[repeated_access[max(0, len(repeated_access)-protected_limit):]] = True
+                order = np.lexsort((pool, real_last[pool], protected))
             else:
                 age=t-real_last[pool]
                 value=heat[pool]*np.exp2(-age/half)
