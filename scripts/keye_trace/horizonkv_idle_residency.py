@@ -22,7 +22,7 @@ POLICIES = ("lru", "lfu4", "guard4", "guard16", "lease256", "ready256", "lease51
             "bitmap-expire", "priced-lru", "priced-guard", "priced-ready", "priced-uncovered",
             "priced-lru-start", "priced-guard-start", "priced-guard-start-high", "priced-guard-ready",
             "feedback-lru", "feedback-guard", "feedback-guard-flat",
-            "admit-lru", "admit-guard")
+            "admit-lru", "admit-guard", "admit-lru-ring", "admit-guard-ring")
 EMPTY = np.empty(0, dtype=np.int32)
 ORACLE = None
 
@@ -161,6 +161,44 @@ class RetentionFeedback:
                     feedback_start_credit=float(self.credit[1]))
 
 
+class RecentPrefetch:
+    """Track recent repeat appearances using only issued row lists."""
+
+    def __init__(self, limit):
+        self.previous = EMPTY
+        self.repeated = [EMPTY] * 3
+        self.limit = limit
+
+    @property
+    def budget_bytes(self):
+        return 4*self.limit*np.dtype(np.int32).itemsize + 64
+
+    def advance(self, wanted, tick, delta):
+        repeated = (np.intersect1d(wanted, self.previous, assume_unique=True)
+                    if delta == 1 else EMPTY)
+        for expired in range(tick-min(delta, 3)+1, tick):
+            self.repeated[expired % 3] = EMPTY
+        for age in (1, 2):
+            slot = (tick-age) % 3
+            self.repeated[slot] = np.setdiff1d(self.repeated[slot], wanted, assume_unique=True)
+        self.repeated[tick % 3] = repeated
+        self.previous = wanted
+        assert len(wanted) <= self.limit
+        return repeated
+
+    def invalidate(self, start, stop):
+        def valid(ids):
+            return ids[(ids < start) | (ids >= stop)]
+        self.previous = valid(self.previous)
+        self.repeated = [valid(ids) for ids in self.repeated]
+
+    def value(self, pool, tick):
+        result = np.zeros(len(pool), dtype=np.float64)
+        for age in (2, 1, 0):
+            result[np.isin(pool, self.repeated[(tick-age) % 3], assume_unique=True)] = 1/(1+age)
+        return result
+
+
 def cohort(agent, dialogue, layers, max_steps):
     teams = defaultdict(list)
     for data, session, _, rows in read_agent(agent):
@@ -244,7 +282,7 @@ def schedule(streams, batch, gap):
         now+=1
 
 
-def replay(ticks, sizes, capacity, issue, policy, audit=None):
+def replay(ticks, sizes, capacity, issue, policy, audit=None, max_active=None):
     offsets=np.cumsum([0]+sizes,dtype=np.int32)
     n=int(offsets[-1])
     resident=np.zeros(n,dtype=bool)
@@ -273,11 +311,13 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None):
     expiring=policy.startswith("turn-early-expire")
     adaptive=policy.startswith("feedback-")
     admit=policy.startswith("admit-")
+    ring=RecentPrefetch(issue*(max_active or len(sizes))) if policy.endswith("-ring") else None
+    dense_admit=admit and ring is None
     price=policy.startswith("priced-") or adaptive
     guard="guard" in policy
     feedback=RetentionFeedback(shared=policy.endswith("-flat")) if adaptive else None
-    pref_last=np.full(n,-2,dtype=np.int32) if admit else None
-    pref_repeat=np.zeros(n,dtype=bool) if admit else None
+    pref_last=np.full(n,-2,dtype=np.int32) if dense_admit else None
+    pref_repeat=np.zeros(n,dtype=bool) if dense_admit else None
     bitmap=EarlyReturnHistory(sizes) if (price or policy=="bitmap-expire") else None
     budget_meta=0
     if policy=="lease256-charged":
@@ -288,11 +328,14 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None):
         budget_meta=bitmap.budget_bytes
     if feedback is not None:
         budget_meta+=feedback.budget_bytes
-    if admit:
+    if dense_admit:
         budget_meta+=pref_last.nbytes+pref_repeat.nbytes
+    if ring is not None:
+        budget_meta+=ring.budget_bytes
     charge=(budget_meta+2047)//2048
     half=16 if policy=="guard16" else 4
     p95=[]
+    last_tick=-1
     for event in ticks:
         t=event.step
         hints[prior_hints]=0
@@ -307,9 +350,11 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None):
             k=slice(a+prefix,b)
             if feedback is not None:
                 feedback.invalidate(a+prefix,b)
-            if admit:
+            if dense_admit:
                 pref_last[k]=-2
                 pref_repeat[k]=False
+            if ring is not None:
+                ring.invalidate(a+prefix,b)
             resident[k]=False
             real_last[k]=-1
             heat[k]=0
@@ -332,8 +377,9 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None):
                 bitmap.touch(i, early)
             d=d+offsets[i]
             wanted=p[:issue]+offsets[i]
-            if feedback is not None:
+            if feedback is not None or ring is not None:
                 observed_prefetch.append(wanted)
+            if feedback is not None:
                 observed_demand.append(d)
             if len(p):
                 all_predictions=p+offsets[i]
@@ -367,7 +413,7 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None):
                     last_early[first]=now
             count[d]+=1
             resident[d]=True
-            if admit:
+            if dense_admit:
                 # Consecutive issued-list appearances can save another
                 # transfer even when neither has been consumed by Attention.
                 pref_repeat[wanted]=pref_last[wanted]==t-1
@@ -375,6 +421,9 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None):
                 resident[wanted[pref_repeat[wanted]]]=True
         if feedback is not None:
             feedback.observe(t,np.concatenate(observed_prefetch),np.concatenate(observed_demand))
+        if ring is not None:
+            resident[ring.advance(np.concatenate(observed_prefetch),t,t-last_tick)]=True
+        last_tick=t
         p95.append(phase0)
         prior_hints=np.concatenate(current_hints) if current_hints else EMPTY
         for i, old_prompt in event.end:
@@ -450,8 +499,11 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None):
                             protected=age==0
                             value=np.maximum(1.0/(age+1),bonus)
                 if admit:
-                    recent=t-pref_last[pool]
-                    pref_value=np.where(pref_repeat[pool] & (recent<=2),1/(1+recent),0)
+                    if ring is None:
+                        recent=t-pref_last[pool]
+                        pref_value=np.where(pref_repeat[pool] & (recent<=2),1/(1+recent),0)
+                    else:
+                        pref_value=ring.value(pool,t)
                     if guard:
                         value=np.maximum(value,.35*pref_value)
                     else:
@@ -534,7 +586,7 @@ def work(task):
             continue
         for cap in (2048,4096):
             for mode in policies:
-                stats, tail, charge=replay(ticks,sizes,cap*batch,issue,mode)
+                stats, tail, charge=replay(ticks,sizes,cap*batch,issue,mode,max_active=batch)
                 rows.append(dict(common,capacity_per_active_request=cap,policy=mode,
                                  metadata_rows=charge,p95_demand_loads=tail,**stats))
     return rows
