@@ -71,7 +71,8 @@ def launch(root, mode, cfg, schedule):
          "/Tan/model/Keye-VL-2.0-30B-A3B","--trust-remote-code","--host","127.0.0.1",
          "--port",str(cfg.port),"--tp-size","1","--pp-size","1","--attention-backend","keye_sa",
          "--context-length","22528","--max-total-tokens","65536","--max-running-requests","4",
-         "--chunked-prefill-size","4096","--mem-fraction-static",".90","--disable-cuda-graph",
+         "--chunked-prefill-size","4096","--mem-fraction-static",str(cfg.mem_fraction_static),
+         "--disable-cuda-graph",
          "--disable-custom-all-reduce","--disable-overlap-schedule",
          "--cpu-offload-gb",str(cfg.cpu_offload_gb),
          "--dtype","bfloat16","--random-seed",str(SEED),"--skip-server-warmup"]
@@ -258,6 +259,8 @@ def main():
                    help="Maximum seconds to wait for the model worker")
     p.add_argument("--cpu-offload-gb", type=int, default=28,
                    help="BF16 model weight budget in host memory, in GiB")
+    p.add_argument("--mem-fraction-static", type=float, default=0.90,
+                   help="SGLang memory fraction for profiling the maximum logical KV pool")
     p.add_argument("--mode",choices=(*MODES,"both","audit"),default="both")
     cfg=p.parse_args()
     cfg.out=cfg.out.resolve()
@@ -273,6 +276,8 @@ def main():
         p.error("--startup-timeout must be positive")
     if cfg.cpu_offload_gb < 0:
         p.error("--cpu-offload-gb must be nonnegative")
+    if not 0 < cfg.mem_fraction_static < 1:
+        p.error("--mem-fraction-static must be between 0 and 1")
     schedule=waves(source,cfg.steps,cfg.tail_steps)
     if cfg.dynamic:
         indexed=defaultdict(list)
@@ -283,11 +288,14 @@ def main():
     frozen = dict(seed=SEED,source=digest(source),capacity=cfg.capacity,steps=cfg.steps,
         tail_steps=cfg.tail_steps,prime=cfg.prime,device_cache=cfg.device_cache,dynamic=cfg.dynamic,
         defer_eviction=cfg.defer_eviction,startup_timeout=cfg.startup_timeout,
-        cpu_offload_gb=cfg.cpu_offload_gb,
+        cpu_offload_gb=cfg.cpu_offload_gb,mem_fraction_static=cfg.mem_fraction_static,
         waves=[[{k:v for k,v in r.items() if k!="input_ids"} for r in w] for w in schedule])
     frozen_path = cfg.out/"frozen.json"
     if frozen_path.exists():
         previous = json.loads(frozen_path.read_text())
+        previous.setdefault("cpu_offload_gb", 28)
+        previous.setdefault("mem_fraction_static", 0.90)
+        previous.setdefault("defer_eviction", False)
         # Startup timeout does not affect requests, runtime or GPU allocation.
         comparable = {k for k in frozen if k != "startup_timeout"}
         if cfg.mode == "audit":
