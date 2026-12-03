@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import faulthandler
 import logging
 import time
 import warnings
@@ -572,6 +573,11 @@ def create_scheduler_watchdog(
         if scheduler.is_initializing:
             return ""
         _, messages = scheduler._check_all_pools(scheduler.get_pool_stats())
+        if getattr(scheduler, "keye_turn_schedule", None) is not None:
+            faulthandler.dump_traceback()
+            batch = scheduler.cur_batch
+            requests = [(r.rid, len(r.origin_input_ids), len(r.output_ids)) for r in batch.reqs]
+            return f"mode={batch.forward_mode} requests={requests}\n" + "\n".join(messages)
         return (
             f"{scheduler.cur_batch.batch_size()=}\n"
             f"{scheduler.cur_batch.reqs=}\n" + "\n".join(messages)
