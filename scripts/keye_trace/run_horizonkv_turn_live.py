@@ -52,6 +52,9 @@ def launch(root, mode, cfg, schedule):
         KEYE_HORIZON_SELECTION_PREFIX=PREFIX,KEYE_SM80_PREFILL_SCORE_CHUNK="64",
         OPENBLAS_NUM_THREADS="4",OMP_NUM_THREADS="4",PYTHONUNBUFFERED="1",
         SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION="false")
+    if cfg.device_cache:
+        opts.update(KEYE_HORIZON_TURN_GPU="1",KEYE_HORIZON_TURN_BATCH="4",
+                    KEYE_HORIZON_TURN_TICKS=str(24*cfg.steps+1))
     env.update(opts)
     cmd=[sys.executable,"-m","sglang.launch_server","--model-path",
          "/Tan/model/Keye-VL-2.0-30B-A3B","--trust-remote-code","--host","127.0.0.1",
@@ -78,6 +81,16 @@ def launch(root, mode, cfg, schedule):
         else:
             raise TimeoutError("Keye server startup")
         for wave,requests in enumerate(schedule):
+            if cfg.prime:
+                prepared=[]
+                for r in requests:
+                    n=(len(r["input_ids"])-1)//64*64
+                    prior=post(url+"/generate",dict(input_ids=r["input_ids"][:n],
+                        rid=f"prime__{r['rid']}",sampling_params=dict(temperature=0,max_new_tokens=1)))
+                    assert len(prior["output_ids"])==1
+                    prepared.append(dict(rid=r["rid"],prefill_tokens=n,
+                                         reused_tokens=prior["meta_info"]["cached_tokens"]))
+                save(root/f"prepared-{wave}.json",prepared)
             response=post(url+"/generate",dict(input_ids=[r["input_ids"] for r in requests],
                 rid=[r["rid"] for r in requests],sampling_params=dict(temperature=0,
                     max_new_tokens=cfg.steps+1,ignore_eos=True),stream=False,return_logprob=True))
@@ -160,6 +173,9 @@ def main():
     p.add_argument("--port",type=int,default=31414)
     p.add_argument("--capacity",type=int,default=2048)
     p.add_argument("--steps",type=int,default=8)
+    p.add_argument("--device-cache",action="store_true",help="Use live GPU lookup, ranking and row copies")
+    p.add_argument("--prime",action="store_true",
+                   help="Prefill all but the final page before timing each distinct four-request wave")
     p.add_argument("--mode",choices=(*MODES,"both","audit"),default="both")
     cfg=p.parse_args()
     cfg.out=cfg.out.resolve()
@@ -167,6 +183,7 @@ def main():
     source=cfg.capture/"requests.jsonl"
     schedule=waves(source)
     save(cfg.out/"frozen.json",dict(seed=SEED,source=digest(source),capacity=cfg.capacity,steps=cfg.steps,
+        prime=cfg.prime,device_cache=cfg.device_cache,
         waves=[[{k:v for k,v in r.items() if k!="input_ids"} for r in w] for w in schedule]))
     for mode in MODES if cfg.mode=="both" else (() if cfg.mode=="audit" else (cfg.mode,)):
         launch(cfg.out/mode,mode,cfg,schedule)

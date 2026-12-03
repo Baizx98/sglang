@@ -25,19 +25,20 @@ class Pending:
             self.v.record_stream(stream)
 
 
+def fingerprints(logical, rids):
+    if not os.getenv("KEYE_HORIZON_PROBE_DIR"):
+        return None
+    return {rid:hashlib.sha256(x.contiguous().numpy().tobytes()).hexdigest()
+            for rid,x in zip(rids,logical.cpu(),strict=True)}
+
+
 def stage_candidates(host, physical, logical, rids, stream, compact):
     # Residency is read-only until the actual Top-k is consumed. A row may be
     # selected by multiple queries, but its original KV payload is immutable.
     valid = [x for x in physical.reshape(-1).tolist() if x >= 0 and x not in host.resident]
     if compact:
         valid = list(dict.fromkeys(valid))
-    fingerprint = None
-    if os.getenv("KEYE_HORIZON_PROBE_DIR"):
-        fingerprint = {
-            rid: hashlib.sha256(x.contiguous().numpy().tobytes()).hexdigest()
-            for rid, x in zip(rids, logical, strict=True)
-        }
-    pending = Pending({x: i for i, x in enumerate(valid)}, len(valid), fingerprint)
+    pending = Pending({x: i for i, x in enumerate(valid)}, len(valid), fingerprints(logical,rids))
     if valid:
         slots = torch.tensor(valid, dtype=torch.long)
         shape = (len(valid), *host.k.shape[1:])
@@ -53,6 +54,30 @@ def stage_candidates(host, physical, logical, rids, stream, compact):
             pending.ready.record()
         pending.pinned = k, v
     return pending
+
+
+class IndexerProjection(torch.nn.Module):
+    def __init__(self,indexer):
+        super().__init__()
+        self.indexer = indexer
+
+    def forward(self, hidden, positions):
+        return self.indexer._get_q_k_w_bf16(hidden,positions,enable_dual_stream=False)
+
+
+def project_on_decode_device(indexer,hidden,positions):
+    # Layer CPU offload ordinarily stages the module inside its own forward.
+    # Cross-layer prediction can run before that wrapper is entered.
+    if next(indexer.q_proj.parameters()).device==hidden.device:
+        return indexer._get_q_k_w_bf16(hidden,positions,enable_dual_stream=False)
+    cached=indexer.__dict__.get("_horizon_lookahead_projection")
+    if cached is None:
+        view=IndexerProjection(indexer)
+        weights={name:tensor.to(hidden.device) for name,tensor in view.state_dict().items()
+                 if tensor.device!=hidden.device}
+        cached=indexer.__dict__["_horizon_lookahead_projection"]=(view,weights)
+    view,weights=cached
+    return torch.func.functional_call(view,weights,(hidden,positions))
 
 
 def issue(source_layer, hidden_states, positions, batch):
@@ -73,13 +98,17 @@ def issue(source_layer, hidden_states, positions, batch):
             continue
         if target == source_layer and target != store.start_layer:
             continue
-        selected = predict(indexer, previous, positions, batch, target)
+        selected = predict(indexer, previous, positions, batch, target,project_on_decode_device)
         logical = selected[:, 1 : store.prefetch_width + 1].contiguous()
         metadata = batch.attn_backend.get_indexer_metadata(target, batch)
         physical = transform_index_page_table_decode(
             page_table=metadata.get_page_table_1(), topk_indices=logical, page_size=1
         )
         host = store.layers[target - store.start_layer]
+        if host.gpu is not None:
+            host.gpu.issue(physical.contiguous())
+            host.gpu_prefetch_fingerprint = fingerprints(logical,batch.rids)
+            continue
         if host.pending is not None:
             raise RuntimeError(f"Unconsumed prefetch on Keye layer {target}")
         host.pending = stage_candidates(

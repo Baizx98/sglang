@@ -213,6 +213,13 @@ def profiled(component, batch_arg=3):
     return decorate
 
 
+def turn_owner(rid):
+    prefix, owner, _turn = rid.split("__")
+    if prefix != "turnlive" or not owner.isdecimal() or int(owner) >= 31:
+        raise ValueError("The experimental turn path requires turnlive__OWNER__TURN IDs")
+    return 1 << int(owner)
+
+
 class TurnResidency:
     """Opt-in session-aware ranking over the existing HostLayer slots."""
 
@@ -230,10 +237,7 @@ class TurnResidency:
         self.tick += 1
         active = 0
         for row, rid in zip(slots.tolist(), rids, strict=True):
-            prefix, owner, _turn = rid.split("__")
-            if prefix != "turnlive" or not owner.isdecimal() or int(owner) >= 31:
-                raise ValueError("The experimental turn path requires turnlive__OWNER__TURN IDs")
-            bit = 1 << int(owner)
+            bit = turn_owner(rid)
             active |= bit
             for token in row:
                 if token >= 0:
@@ -258,22 +262,39 @@ class TurnResidency:
 
 
 class HostLayer:
-    def __init__(self, size, heads, dim, dtype, device, capacity):
+    def __init__(self, size, heads, dim, dtype, device, capacity, prefetch_width=0):
         self.k = torch.zeros((size, heads, dim), dtype=dtype, pin_memory=True)
         self.v = torch.zeros_like(self.k, pin_memory=True)
         self.device = device
         self.capacity = capacity
-        self.hot_k = torch.empty((capacity, heads, dim), dtype=dtype, device=device)
-        self.hot_v = torch.empty_like(self.hot_k)
         self.resident = OrderedDict()  # physical pool slot -> hot-buffer slot
-        self.free = deque(range(capacity))
         self.pending = None
         mode = os.getenv("KEYE_HORIZON_TURN_POLICY")
         if mode not in {None, "lru", "pause"} or (mode and not capacity):
             raise ValueError("Live turn policy needs a positive HostLayer cache and lru or pause")
-        self.turn_residency = TurnResidency(mode) if mode else None
+        self.gpu = None
+        self.gpu_prefetch_fingerprint = None
+        if os.getenv("KEYE_HORIZON_TURN_GPU") == "1":
+            from .turn_gpu import LiveCache
+
+            if not mode:
+                raise ValueError("GPU turn storage requires an explicit turn policy")
+            self.gpu = LiveCache(self.k,self.v,capacity,int(os.getenv("KEYE_HORIZON_TURN_BATCH","4")),
+                                 prefetch_width,int(os.getenv("KEYE_HORIZON_TURN_TICKS","192")),
+                                 device,mode=="pause")
+            self.capacity = self.gpu.capacity
+            self.hot_k,self.hot_v = self.gpu.k,self.gpu.v
+            self.turn_residency = None
+        else:
+            self.hot_k = torch.empty((capacity, heads, dim), dtype=dtype, device=device)
+            self.hot_v = torch.empty_like(self.hot_k)
+            self.turn_residency = TurnResidency(mode) if mode else None
+        self.free = deque(range(self.capacity)) if self.gpu is None else None
 
     def write(self, slots, k, v):
+        if self.gpu is not None:
+            self.gpu.invalidate(slots)
+            slots = slots.cpu()
         ids = slots.tolist()
         if self.pending is not None and any(token in self.pending.ids for token in ids):
             raise RuntimeError("A new KV write conflicts with in-flight historical prefetch")
@@ -287,6 +308,31 @@ class HostLayer:
             hot = self.resident.pop(token, None)
             if hot is not None:
                 self.free.append(hot)
+
+    def stage_gpu(self, slots, batch, layer_id, logical_indices):
+        tag = getattr(batch, "_horizon_turn_owner_device", None)
+        if tag is None:
+            owners = [turn_owner(rid) for rid in batch.rids]
+            active = 0
+            for owner in owners:
+                active |= owner
+            tag = batch._horizon_turn_owner_device = (
+                torch.tensor(owners,dtype=torch.int32,device=self.device),active)
+        metadata = batch_metadata(
+            batch,os.getenv("KEYE_HORIZON_SELECTION_PREFIX","selection__")
+        ) if os.getenv("KEYE_HORIZON_PROBE_DIR") else None
+        k,v,selected,counts = self.gpu.stage(slots.contiguous(),*tag,metadata is not None)
+        if metadata is not None:
+            physical = [s for s in slots.flatten().tolist() if s>=0]
+            emit(dict(kind="physical_batch",layer_id=layer_id,**metadata,
+                      logical_selected=len(physical),physical_selected=len(set(physical)),
+                      miss_copies=counts[0],prefetch_copies=counts[1],
+                      prefetch_candidates=self.gpu_prefetch_fingerprint,staged_rows=slots.numel(),
+                      main_row_bytes=self.k[0].numel()*self.k.element_size()*2,
+                      topk_by_request={rid:hashlib.sha256(ids.contiguous().numpy().tobytes()).hexdigest()
+                         for rid,ids in zip(metadata["request_ids"],logical_indices.cpu(),strict=True)}))
+        self.gpu_prefetch_fingerprint = None
+        return k,v,selected
 
     def stage(self, slots, batch, layer_id, logical_indices):
         selection_metadata = (
@@ -514,6 +560,11 @@ class HostStore:
         max_requests = int(os.getenv("KEYE_EVICTION_AB_MAX_REQUESTS", "1")) if ab else 1
         if ab and (capacity <= 0 or max_requests <= 0):
             raise ValueError("Eviction A/B requires positive per-request LRU and batch capacity")
+        self.prefetch_width = int(os.getenv("KEYE_HORIZON_CANONICAL_PREFETCH_WIDTH", "0"))
+        if not 0 <= self.prefetch_width <= 3071:
+            raise ValueError("Canonical Keye prefetch width must be between 0 and 3071")
+        if ab and os.getenv("KEYE_HORIZON_TURN_GPU")=="1":
+            raise ValueError("The live GPU cache is separate from the eviction study")
         self.layers = [
             HostLayer(
                 pool.size + pool.page_size,
@@ -522,14 +573,12 @@ class HostStore:
                 pool.dtype,
                 pool.device,
                 capacity * max_requests,
+                self.prefetch_width,
             )
             for _ in range(pool.layer_num)
         ]
         self.start_layer = pool.start_layer
         self.device = pool.device
-        self.prefetch_width = int(os.getenv("KEYE_HORIZON_CANONICAL_PREFETCH_WIDTH", "0"))
-        if not 0 <= self.prefetch_width <= 3071:
-            raise ValueError("Canonical Keye prefetch width must be between 0 and 3071")
         if self.prefetch_width:
             if ab:
                 raise ValueError("Canonical prefetch uses the shared HostLayer cache")
@@ -549,8 +598,11 @@ class HostStore:
                     layer.k.nbytes + layer.v.nbytes for layer in self.layers
                 ),
                 "persistent_hbm_main_kv_bytes": sum(
-                    layer.hot_k.nbytes + layer.hot_v.nbytes for layer in self.layers
+                    layer.capacity*layer.k[0].numel()*layer.k.element_size()*2 for layer in self.layers
                 ),
+                "gpu_cache_metadata_bytes":sum(layer.gpu.metadata_bytes for layer in self.layers if layer.gpu),
+                "gpu_reserved_main_kv_bytes":sum(layer.hot_k.nbytes+layer.hot_v.nbytes
+                                                for layer in self.layers if layer.gpu),
                 "cache_capacity_tokens_per_layer": capacity,
                 "logical_pool_tokens": pool.size,
                 "layer_count": pool.layer_num,
@@ -560,7 +612,8 @@ class HostStore:
         )
 
     def write(self, layer, loc, k, v):
-        self.layers[layer - self.start_layer].write(loc.long().cpu(), k, v)
+        target = self.layers[layer-self.start_layer]
+        target.write(loc.long() if target.gpu is not None else loc.long().cpu(),k,v)
 
     def prefill(self, layer, metadata, token_slots):
         host = self.layers[layer - self.start_layer]

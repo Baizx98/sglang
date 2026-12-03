@@ -21,14 +21,9 @@ from horizonkv_turn_gpu import (
 )
 
 
-@triton.jit
-def invalidate(Ids, Map, SlotIds, N: tl.constexpr, BLOCK: tl.constexpr):
-    lane = tl.program_id(0)*BLOCK+tl.arange(0,BLOCK)
-    row = tl.load(Ids+lane,lane<N,0)
-    slot = tl.load(Map+row,lane<N,-1)
-    tl.store(Map+row,-1,lane<N)
-    tl.store(SlotIds+slot,-1,(lane<N)&(slot>=0))
-
+from sglang.srt.layers.attention.keye_topk.turn_gpu import (
+    commit, copy_rows, count_groups, count_ids, exact_cut, group_cut, invalidate,
+)
 
 @triton.jit
 def lookup(Ids, CurrIds, CurrSlots, Free, Map, SlotIds, Last, Mapped, Access,
@@ -61,107 +56,6 @@ def lookup(Ids, CurrIds, CurrSlots, Free, Map, SlotIds, Last, Mapped, Access,
         tl.store(Access+lane,missing,lane<N)
     tl.store(CopyIds+lane,tl.where(missing,row,-1),lane<N)
     tl.store(CopySlots+lane,slot,lane<N)
-
-
-@triton.jit
-def copy_rows(HostK, HostV, PoolK, PoolV, Src, Dst, N,
-              WIDTH: tl.constexpr, BLOCK: tl.constexpr):
-    lane=tl.program_id(0)*BLOCK+tl.arange(0,BLOCK)
-    row=tl.load(Src+lane,lane<N,-1)
-    slot=tl.load(Dst+lane,lane<N,-1)
-    col=tl.arange(0,WIDTH)[None,:]
-    host=row[:,None]*WIDTH+col
-    out=slot[:,None]*WIDTH+col
-    q=((lane<N)&(row>=0))[:,None]
-    tl.store(PoolK+out,tl.load(HostK+host,q,0),q)
-    tl.store(PoolV+out,tl.load(HostV+host,q,0),q)
-
-
-@triton.jit
-def count_groups(SlotIds, Last, Owner, Paused, Bins, Groups, N, Tick,
-                 NB: tl.constexpr, SLEEP: tl.constexpr, BLOCK: tl.constexpr):
-    i=tl.program_id(0)*BLOCK+tl.arange(0,BLOCK)
-    row=tl.load(SlotIds+i,i<N,-1)
-    t=tl.load(Last+i,(i<N)&(row>=0),-1)
-    valid=(row>=0)&(t>=0)
-    age=Tick-t
-    # Every four effective ages have four active ranks and one paused rank.
-    # The paused rank wins the real-last-use tie at effective age 4a+3.
-    group=5*(age//4)+age%4+(age%4==3).to(tl.int32)
-    if SLEEP:
-        who=tl.load(Owner+row,valid,0).to(tl.int32)
-        idle=tl.load(Paused+who,valid,0).to(tl.int1)
-        group=tl.where(idle,5*age+3,group)
-    tl.store(Groups+i,tl.where(valid,group,NB),i<N)
-    hist=tl.histogram(group,NB,mask=valid)
-    tl.atomic_add(Bins+tl.arange(0,NB),hist,hist>0,sem="relaxed")
-
-
-@triton.jit
-def group_cut(Bins, Cut, Tied, RetireCount, Capacity, NB: tl.constexpr):
-    b=tl.arange(0,NB)
-    hist=tl.load(Bins+b)
-    cumulative=tl.cumsum(hist,axis=0)
-    cut=tl.min(tl.where(cumulative>=Capacity,b,NB),axis=0)
-    less=tl.sum(tl.where(b<cut,hist,0),axis=0)
-    tl.store(Cut,cut)
-    tl.store(Tied,Capacity-less)
-    tl.store(Bins+b,0)
-    tl.store(RetireCount,0)
-
-
-@triton.jit
-def count_ids(SlotIds, Groups, Cut, IdBins, N, GROUP_BINS: tl.constexpr,
-              ID_BINS: tl.constexpr, RADIX: tl.constexpr, BLOCK: tl.constexpr):
-    cutoff=tl.load(Cut)
-    if cutoff<GROUP_BINS:
-        i=tl.program_id(0)*BLOCK+tl.arange(0,BLOCK)
-        row=tl.load(SlotIds+i,i<N,-1)
-        group=tl.load(Groups+i,i<N,GROUP_BINS)
-        hist=tl.histogram(row//RADIX,ID_BINS,mask=(row>=0)&(group==cutoff)&(i<N))
-        tl.atomic_add(IdBins+tl.arange(0,ID_BINS),hist,hist>0,sem="relaxed")
-
-
-@triton.jit
-def exact_cut(Map, Groups, Cut, Tied, IdBins, CutId, NROWS,
-              GROUP_BINS: tl.constexpr, ID_BINS: tl.constexpr, RADIX: tl.constexpr):
-    cutoff=tl.load(Cut)
-    idcut=-1
-    if cutoff<GROUP_BINS:
-        b=tl.arange(0,ID_BINS)
-        counts=tl.load(IdBins+b)
-        reverse=tl.sum(counts,axis=0)-tl.cumsum(counts,axis=0)
-        num=tl.load(Tied)
-        # Greatest row ID wins, so search the nonempty reverse prefix.
-        # Locate the last included ID bin, not the largest included ID bin.
-        bucket=tl.min(tl.where((reverse<num)&(counts>0),b,ID_BINS),axis=0)
-        after=tl.sum(tl.where(b>bucket,counts,0),axis=0)
-        row=bucket*RADIX+tl.arange(0,RADIX)
-        slot=tl.load(Map+row,row<NROWS,-1)
-        group=tl.load(Groups+slot,slot>=0,GROUP_BINS)
-        tied=group==cutoff
-        later=tl.sum(tied.to(tl.int32),axis=0)-tl.cumsum(tied.to(tl.int32),axis=0)
-        idcut=tl.min(tl.where(tied&(later<num-after),row,NROWS),axis=0)
-        tl.store(IdBins+b,0)
-    tl.store(CutId,idcut)
-
-
-@triton.jit
-def commit(SlotIds, Groups, Map, Cut, CutId, Free, FreeCount, N,
-           NB: tl.constexpr, BLOCK: tl.constexpr):
-    i=tl.program_id(0)*BLOCK+tl.arange(0,BLOCK)
-    row=tl.load(SlotIds+i,i<N,-1)
-    group=tl.load(Groups+i,i<N,NB)
-    cut=tl.load(Cut)
-    idcut=tl.load(CutId)
-    keep=(group<cut)|((group==cut)&(cut<NB)&(row>=idcut))
-    remove=(i<N)&~keep
-    tl.store(Map+row,-1,remove&(row>=0))
-    tl.store(SlotIds+i,-1,remove)
-    count=tl.sum(remove.to(tl.int32),axis=0)
-    rank=tl.cumsum(remove.to(tl.int32),axis=0)-1
-    end=tl.atomic_add(FreeCount,count,sem="relaxed")
-    tl.store(Free+end+rank,i,remove)
 
 
 @dataclass

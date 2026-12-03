@@ -834,18 +834,24 @@ class KeyeSparseAttnBackend(AttentionBackend):
         if self.use_sm80_dsa:
             capacity_slots = token_slots
             if hasattr(pool, "horizon_store"):
-                with span(forward_batch, layer.layer_id, "kv_selection_to_cpu"):
-                    cpu_slots = token_slots.cpu()
-                    cpu_indices = topk_indices.cpu()
                 layer_offset = layer.layer_id - pool.start_layer
-                if studies is not None:
-                    k_cache, v_cache, token_slots = studies[layer_offset].consume(
-                        forward_batch, layer.layer_id, cpu_indices, cpu_slots, mark, k, v
+                host = pool.horizon_store.layers[layer_offset]
+                if host.gpu is not None:
+                    k_cache, v_cache, token_slots = host.stage_gpu(
+                        token_slots,forward_batch,layer.layer_id,topk_indices
                     )
                 else:
-                    k_cache, v_cache, token_slots = pool.horizon_store.layers[layer_offset].stage(
-                        cpu_slots, forward_batch, layer.layer_id, cpu_indices
-                    )
+                    with span(forward_batch, layer.layer_id, "kv_selection_to_cpu"):
+                        cpu_slots = token_slots.cpu()
+                        cpu_indices = topk_indices.cpu()
+                    if studies is not None:
+                        k_cache, v_cache, token_slots = studies[layer_offset].consume(
+                            forward_batch, layer.layer_id, cpu_indices, cpu_slots, mark, k, v
+                        )
+                    else:
+                        k_cache, v_cache, token_slots = host.stage(
+                            cpu_slots, forward_batch, layer.layer_id, cpu_indices
+                        )
             if os.getenv("KEYE_HORIZON_CAPACITY_DIR"):
                 from sglang.srt.layers.attention.keye_topk.capacity_trace import record
 

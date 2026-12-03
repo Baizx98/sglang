@@ -16,15 +16,16 @@ _offsets = {}
 _CHUNK_STEPS = 32
 
 
-def predict(indexer, previous_x, positions, batch, layer):
+def predict(indexer, previous_x, positions, batch, layer, projection=None):
     """Rank historical rows with the target indexer and reserve current slot."""
     metadata = batch.attn_backend.get_indexer_metadata(layer, batch)
     history = (metadata.get_seqlens_int32() - 1).clamp_min(0)
     pages = metadata.get_page_table_1()
     keys = batch.token_to_kv_pool.get_index_k_bf16_buffer(layer)
-    query, _, weights = indexer._get_q_k_w_bf16(
-        previous_x, positions, enable_dual_stream=False
-    )
+    if projection is None:
+        query, _, weights = indexer._get_q_k_w_bf16(previous_x,positions,enable_dual_stream=False)
+    else:
+        query, _, weights = projection(indexer,previous_x,positions)
     scores = keye_indexer_score_paged(
         query, keys, pages, weights, history, indexer.softmax_scale
     )
