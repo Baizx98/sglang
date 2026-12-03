@@ -135,11 +135,19 @@ class RankInput:
     bits: int
     span: int
 
-    def choose(self, use_pause, scratch):
+    def write_keys(self, use_pause, scratch):
         n = len(self.ids)
         lru_keys[(triton.cdiv(n, 256),)](self.ids, self.last, self.owner, self.paused,
             scratch, n, self.tick, self.span, self.bits, use_pause, 256)
+
+    def choose(self, use_pause, scratch):
+        self.write_keys(use_pause,scratch)
         return torch.topk(scratch, len(self.keep), sorted=False).indices
+
+    def keep_mask(self, use_pause, scratch):
+        self.write_keys(use_pause,scratch)
+        threshold = torch.kthvalue(scratch,len(self.ids)-len(self.keep)+1).values
+        return scratch>=threshold
 
 
 def device(array):
@@ -317,6 +325,8 @@ def verify_ranks(cases, use_pause):
         scratch=torch.empty_like(case.ids,dtype=torch.int64)
         chosen = case.ids[case.choose(use_pause,scratch)].cpu().numpy()
         np.testing.assert_array_equal(np.sort(chosen),case.keep)
+        kept = case.ids[case.keep_mask(use_pause,scratch)].cpu().numpy()
+        np.testing.assert_array_equal(kept,case.keep)
         result += 1
     return result
 
@@ -327,7 +337,7 @@ def time_rank(cases, repeats):
         case=cases[index]
         scratch=torch.empty_like(case.ids,dtype=torch.int64)
         graphs={}
-        for phase in ("keys", "keys_and_topk"):
+        for phase in ("keys", "keys_and_topk", "keys_and_cutoff"):
             for paused in (False,True):
                 graph=torch.cuda.CUDAGraph()
                 case.choose(paused,scratch)
@@ -335,10 +345,10 @@ def time_rank(cases, repeats):
                     for _ in range(16):
                         if phase=="keys_and_topk":
                             case.choose(paused,scratch)
+                        elif phase=="keys_and_cutoff":
+                            case.keep_mask(paused,scratch)
                         else:
-                            n=len(case.ids)
-                            lru_keys[(triton.cdiv(n,256),)](case.ids,case.last,case.owner,case.paused,
-                                scratch,n,case.tick,case.span,case.bits,paused,256)
+                            case.write_keys(paused,scratch)
                 graphs[phase,paused]=graph
                 graph.replay()
         settings=list(graphs)
