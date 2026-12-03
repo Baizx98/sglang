@@ -304,7 +304,8 @@ def future_use(ticks, offsets, issue):
     return list(reversed(frames))
 
 
-def replay(ticks, sizes, capacity, issue, policy, audit=None, max_active=None, horizon=None):
+def replay(ticks, sizes, capacity, issue, policy, audit=None, max_active=None, horizon=None,
+           observe_commit=None):
     offsets=np.cumsum([0]+sizes,dtype=np.int32)
     n=int(offsets[-1])
     resident=np.zeros(n,dtype=bool)
@@ -369,6 +370,9 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None, max_active=None, h
         current_hints=[]
         observed_prefetch=[]
         observed_demand=[]
+        if observe_commit is not None:
+            transfer_prefetch=[]
+            transfer_demand=[]
         for i,prefix in event.start:
             if bitmap is not None:
                 wait = t-dormant_since[i] if dormant_since[i]>=0 else None
@@ -416,6 +420,9 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None, max_active=None, h
             pre=wanted[~resident[wanted]]
             used=np.intersect1d(pre,d[~hits],assume_unique=True)
             missing=np.setdiff1d(d[~hits],used,assume_unique=True)
+            if observe_commit is not None:
+                transfer_prefetch.append(pre)
+                transfer_demand.append(missing)
             moved=np.concatenate((pre,missing))
             counters[:7]+=(len(d),int(hits.sum()),len(missing),len(pre),len(used),
                            int(seen[moved].sum()),int(discarded[moved].sum()))
@@ -576,6 +583,10 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None, max_active=None, h
             resident[killed]=False
             discarded[killed]=True
             counters[11]+=len(killed)
+        if observe_commit is not None:
+            asleep=(dormant_since>=0) & ~np.isin(np.arange(len(sizes)),list(event.ready))
+            observe_commit(event,np.concatenate(transfer_prefetch),np.concatenate(transfer_demand),
+                           pool,real_last[pool],owner[pool],asleep,np.flatnonzero(resident))
     assert counters[0]==counters[1]+counters[2]+counters[4]
     names=("requests","start_hits","demand_loads","prefetch_loads","prefetch_used","repeated_loads",
            "reload_after_eviction","first4_requests","first4_h2d","first4_demand","after4_h2d","evictions")
