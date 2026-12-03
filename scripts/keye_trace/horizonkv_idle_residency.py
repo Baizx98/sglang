@@ -317,7 +317,8 @@ def future_use(ticks, offsets, issue):
 
 
 def replay(ticks, sizes, capacity, issue, policy, audit=None, max_active=None, horizon=None,
-           observe_commit=None, active_through_commit=False, oracle_admit_prefetch=True):
+           observe_commit=None, active_through_commit=False, oracle_admit_prefetch=True,
+           ranker=None):
     offsets=np.cumsum([0]+sizes,dtype=np.int32)
     n=int(offsets[-1])
     resident=np.zeros(n,dtype=bool)
@@ -375,6 +376,8 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None, max_active=None, h
         budget_meta+=pref_last.nbytes+pref_repeat.nbytes
     if ring is not None:
         budget_meta+=ring.budget_bytes
+    if ranker is not None:
+        budget_meta += ranker.metadata_bytes
     charge=(budget_meta+2047)//2048
     half=16 if policy=="guard16" else 4
     p95=[]
@@ -490,8 +493,11 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None, max_active=None, h
                 anchor[ids[order[-lease:]]]=True
         pool=np.flatnonzero(resident)
         excess=len(pool)-(capacity-charge)
+        scores = ranker(event, pool, real_last[pool], excess) if ranker is not None else None
         if excess>0:
-            if policy=="lru":
+            if scores is not None:
+                order = np.lexsort((pool, real_last[pool], scores))
+            elif policy=="lru":
                 order=np.lexsort((pool,real_last[pool]))
             elif policy.startswith("segmented-"):
                 recent = np.lexsort((pool, real_last[pool]))

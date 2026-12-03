@@ -34,7 +34,7 @@ def cohort(root):
     return [sessions[key] for key in sorted(sessions)]
 
 
-def read_call(paths, row, layer, steps):
+def read_call(paths, row, layer, steps, ranked=False):
     trace = torch.load(paths[row["rid"], layer], weights_only=True, map_location="cpu", mmap=True)
     native = trace["exact_indices"][:steps].numpy()
     lookahead = trace["lookahead_indices"][:steps, :PREFETCH+1].numpy()
@@ -46,11 +46,25 @@ def read_call(paths, row, layer, steps):
     np.testing.assert_array_equal(lookahead[:, 0], positions)
     frames = []
     for d, p, current in zip(native, lookahead[:, 1:], positions, strict=True):
-        demand = np.unique(d[(d >= 0) & (d < current)]).astype(np.int32)
+        demand = d[(d >= 0) & (d < current)].astype(np.int32)
+        assert len(np.unique(demand)) == len(demand)
+        if not ranked:
+            demand.sort()
         p = p.astype(np.int32)
         assert ((p >= 0) & (p < current)).all() and len(np.unique(p)) == PREFETCH
         frames.append((demand, p))
     return Call(row["prompt_tokens"], row["prefix"], frames)
+
+
+def index_capture(root):
+    paths = {}
+    for path in (root / "lookahead").glob("chunk_*.pt"):
+        name = path.stem.split("_", 2)[2]
+        rid, layer_and_steps = name.split("_target_layer_", 1)
+        key = rid, int(layer_and_steps.split("_", 1)[0])
+        assert key not in paths
+        paths[key] = path
+    return paths
 
 
 def main():
@@ -67,13 +81,7 @@ def main():
     sessions = cohort(cfg.capture)
     dataset = sessions[0][0]["dataset"]
     assert all(row["dataset"] == dataset for group in sessions for row in group)
-    paths = {}
-    for path in (cfg.capture / "lookahead").glob("chunk_*.pt"):
-        name = path.stem.split("_", 2)[2]
-        rid, layer_and_steps = name.split("_target_layer_", 1)
-        key = rid, int(layer_and_steps.split("_", 1)[0])
-        assert key not in paths
-        paths[key] = path
+    paths = index_capture(cfg.capture)
     batch = min(len(sessions)-1, 4)
     cfg.out.mkdir(parents=True, exist_ok=True)
     belady = compile_belady(cfg.out) if cfg.opportunity else None
