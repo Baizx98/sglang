@@ -1,0 +1,178 @@
+"""Exercise turn-aware residency in the live Keye HostStore and real Indexer."""
+import argparse
+from collections import defaultdict
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+from urllib.request import urlopen
+
+from horizonkv_activation_cache import digest, export, jsonl, save
+from horizonkv_predictive_runtime import inventory, post
+from run_horizonkv_shared_prefix_live import GPUS, SEED
+
+MODES = ("lru", "pause")
+PREFIX = "turnlive__"
+OWNERS = ((0,1,2,3),(2,3,4,5),(0,1,4,5))*2
+
+
+def waves(source):
+    sessions=defaultdict(list)
+    for item in jsonl(source):
+        if item["split"]=="test" and item["dataset"]=="SWE-bench Verified":
+            sessions[item["session"]].append(item)
+    assert len(sessions)==6 and all(len(group)==4 for group in sessions.values())
+    orders=[iter(sorted(rows,key=lambda row:row["turn"])) for _,rows in sorted(sessions.items())]
+    schedule=[]
+    for i,owners in enumerate(OWNERS):
+        requests=[]
+        for owner in owners:
+            row=next(orders[owner])
+            requests.append(dict(rid=f"{PREFIX}{owner}__{row['turn']}",owner=owner,
+                 input_ids=row["input_ids"],prompt_tokens=row["prompt_tokens"],
+                 source_rid=row["source_rid"],sha256=row["input_sha256"]))
+        schedule.append(requests)
+    assert all(next(it,None) is None for it in orders)
+    assert len({r["sha256"] for g in schedule for r in g})==24
+    return schedule
+
+
+def launch(root, mode, cfg, schedule):
+    selected=inventory(GPUS[:1],require_idle=True)
+    root.mkdir(exist_ok=True)
+    env={k:v for k,v in os.environ.items() if not k.startswith(("KEYE_","SGLANG_"))}
+    opts=dict(CUDA_VISIBLE_DEVICES=GPUS[0],KEYE_SM80_DSA="1",KEYE_SM80_EXACT_TOPK="1",
+        KEYE_HORIZON_STORAGE="lru",KEYE_HORIZON_HOST_RADIX="1",
+        KEYE_HORIZON_CACHE_TOKENS=str(4*cfg.capacity),KEYE_HORIZON_COMPACT_BATCH_KV="1",
+        KEYE_HORIZON_CANONICAL_PREFETCH_WIDTH="512",KEYE_HORIZON_TURN_POLICY=mode,
+        KEYE_HORIZON_PROBE_DIR=str(root/"probe"),KEYE_HORIZON_RID_PREFIX=PREFIX,
+        KEYE_HORIZON_SELECTION_PREFIX=PREFIX,KEYE_SM80_PREFILL_SCORE_CHUNK="64",
+        OPENBLAS_NUM_THREADS="4",OMP_NUM_THREADS="4",PYTHONUNBUFFERED="1",
+        SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION="false")
+    env.update(opts)
+    cmd=[sys.executable,"-m","sglang.launch_server","--model-path",
+         "/Tan/model/Keye-VL-2.0-30B-A3B","--trust-remote-code","--host","127.0.0.1",
+         "--port",str(cfg.port),"--tp-size","1","--pp-size","1","--attention-backend","keye_sa",
+         "--context-length","22528","--max-total-tokens","65536","--max-running-requests","4",
+         "--chunked-prefill-size","4096","--mem-fraction-static",".90","--disable-cuda-graph",
+         "--disable-custom-all-reduce","--disable-overlap-schedule","--cpu-offload-gb","28",
+         "--dtype","bfloat16","--random-seed",str(SEED),"--skip-server-warmup"]
+    save(root/"launch.json",dict(devices=selected,command=cmd,environment=opts,
+         commit=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip()))
+    with (root/"server.log").open("x") as log:
+        server=subprocess.Popen(cmd,env=env,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+    url=f"http://127.0.0.1:{cfg.port}"
+    try:
+        deadline=time.monotonic()+720
+        while time.monotonic()<deadline:
+            if server.poll() is not None:
+                raise RuntimeError(f"Server exited with {server.returncode}; see {root/'server.log'}")
+            try:
+                with urlopen(url+"/health",timeout=2):
+                    break
+            except OSError:
+                time.sleep(2)
+        else:
+            raise TimeoutError("Keye server startup")
+        for wave,requests in enumerate(schedule):
+            response=post(url+"/generate",dict(input_ids=[r["input_ids"] for r in requests],
+                rid=[r["rid"] for r in requests],sampling_params=dict(temperature=0,
+                    max_new_tokens=cfg.steps+1,ignore_eos=True),stream=False,return_logprob=True))
+            assert len(response)==len(requests)
+            assert all(len(r["output_ids"])==cfg.steps+1 for r in response)
+            save(root/f"response-{wave}.json",response)
+            print(mode,wave,"cached",[r["meta_info"].get("cached_tokens") for r in response],flush=True)
+        goal=sum(map(len,schedule))*48*cfg.steps
+        for _ in range(100):
+            path=root/"probe/probe_rank_00.jsonl"
+            rows=list(jsonl(path)) if path.exists() else []
+            if sum(len(x["request_ids"]) for x in rows if x["kind"]=="physical_batch")==goal:
+                return
+            time.sleep(1)
+        raise RuntimeError("Incomplete layer probes")
+    finally:
+        if server.poll() is None:
+            os.killpg(server.pid,signal.SIGTERM)
+            try:
+                server.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                os.killpg(server.pid,signal.SIGKILL)
+                server.wait()
+
+
+def data(path):
+    rows={}
+    timings={}
+    for item in jsonl(path/"probe/probe_rank_00.jsonl"):
+        if item["kind"] not in ("physical_batch","span"):
+            continue
+        key=tuple(sorted(zip(item["request_ids"],item["decode_steps"],strict=True)))
+        table,k=(rows,(item["layer_id"],key)) if item["kind"]=="physical_batch" else (timings,key)
+        assert k not in table
+        table[k]=item
+    return rows,timings
+
+
+def audit(root, schedule, steps):
+    by_wave={r["rid"]:wave for wave,g in enumerate(schedule) for r in g}
+    for wave,_ in enumerate(schedule):
+        a,b=(json.loads((root/m/f"response-{wave}.json").read_text()) for m in MODES)
+        for x,y in zip(a,b,strict=True):
+            assert x["output_ids"]==y["output_ids"]
+            assert x["meta_info"]["output_token_logprobs"]==y["meta_info"]["output_token_logprobs"]
+            assert x["meta_info"]["cached_tokens"]==y["meta_info"]["cached_tokens"]
+    (left,lt),(right,rt)=(data(root/m) for m in MODES)
+    if left.keys()!=right.keys() or lt.keys()!=rt.keys():
+        raise ValueError("Actual live batches differed; no paired timing or traffic comparison")
+    rows,times=[],[]
+    for (layer,key),a in left.items():
+        b=right[layer,key]
+        for k in ("topk_by_request","prefetch_candidates","logical_selected","physical_selected","main_row_bytes"):
+            assert a[k]==b[k],(layer,key,k)
+        assert (a["prefetch_candidates"] is not None)==(layer>0)
+        wave=by_wave[key[0][0]]
+        assert all(by_wave[rid]==wave for rid,_ in key)
+        rows.append(dict(wave=wave,layer=layer,batch=len(key),max_step=max(s for _,s in key),
+            lru_demand=a["miss_copies"],pause_demand=b["miss_copies"],
+            lru_prefetch=a["prefetch_copies"],pause_prefetch=b["prefetch_copies"],
+            logical_rows=a["logical_selected"],physical_rows=a["physical_selected"],row_bytes=a["main_row_bytes"]))
+    assert sum(r["batch"] for r in rows)==sum(map(len,schedule))*steps*48
+    for key,a in lt.items():
+        b=rt[key]
+        times.append(dict(wave=by_wave[key[0][0]],batch=len(key),max_step=max(s for _,s in key),
+                          lru_model_ms=a["cuda_stream_span_ms"],pause_model_ms=b["cuda_stream_span_ms"]))
+    export(root/"live-traffic.csv",rows)
+    export(root/"live-timing.csv",times)
+    save(root/"audit.json",dict(steps=steps,waves=len(schedule),requests=sum(map(len,schedule)),
+        matched_layer_batches=len(rows),matched_model_steps=len(times),fixed_prefetch=512,
+        same_all_target_selection=True,same_logits_for_generated_tokens=True,
+        same_cached_prefix_counts=True,hardware="single A6000, CPU-offloaded weights",
+        contract="Wave-paired full model HostStore. Probe timing is descriptive with CPU-offloaded weights."))
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--capture",required=True,type=Path)
+    p.add_argument("--out",required=True,type=Path)
+    p.add_argument("--port",type=int,default=31414)
+    p.add_argument("--capacity",type=int,default=2048)
+    p.add_argument("--steps",type=int,default=8)
+    p.add_argument("--mode",choices=(*MODES,"both","audit"),default="both")
+    cfg=p.parse_args()
+    cfg.out=cfg.out.resolve()
+    cfg.out.mkdir(exist_ok=True,parents=True)
+    source=cfg.capture/"requests.jsonl"
+    schedule=waves(source)
+    save(cfg.out/"frozen.json",dict(seed=SEED,source=digest(source),capacity=cfg.capacity,steps=cfg.steps,
+        waves=[[{k:v for k,v in r.items() if k!="input_ids"} for r in w] for w in schedule]))
+    for mode in MODES if cfg.mode=="both" else (() if cfg.mode=="audit" else (cfg.mode,)):
+        launch(cfg.out/mode,mode,cfg,schedule)
+    if all((cfg.out/m/f"response-{len(schedule)-1}.json").exists() for m in MODES):
+        audit(cfg.out,schedule,cfg.steps)
+
+
+if __name__=="__main__":
+    main()

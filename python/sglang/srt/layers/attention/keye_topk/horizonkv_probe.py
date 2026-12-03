@@ -135,6 +135,11 @@ def span(batch, layer_id, component, **fields):
             with component_scope(component, layer_id, fields):
                 yield
             return
+    if os.getenv("KEYE_HORIZON_TURN_POLICY") and component != "model_total":
+        # The live experiment keeps per-layer row counts, but timing probes
+        # bracket only the complete model step.
+        yield
+        return
     metadata = batch_metadata(batch) if os.getenv("KEYE_HORIZON_PROBE_DIR") else None
     if metadata is None:
         yield
@@ -208,6 +213,50 @@ def profiled(component, batch_arg=3):
     return decorate
 
 
+class TurnResidency:
+    """Opt-in session-aware ranking over the existing HostLayer slots."""
+
+    def __init__(self, mode):
+        self.mode = mode
+        self.tick = -1
+        self.last = {}
+        self.claims = {}
+
+    def invalidate(self, token):
+        self.last.pop(token, None)
+        self.claims.pop(token, None)
+
+    def choose(self, slots, rids, capacity):
+        self.tick += 1
+        active = 0
+        for row, rid in zip(slots.tolist(), rids, strict=True):
+            prefix, owner, _turn = rid.split("__")
+            if prefix != "turnlive" or not owner.isdecimal() or int(owner) >= 31:
+                raise ValueError("The experimental turn path requires turnlive__OWNER__TURN IDs")
+            bit = 1 << int(owner)
+            active |= bit
+            for token in row:
+                if token >= 0:
+                    self.last[token] = self.tick
+                    self.claims[token] = self.claims.get(token, 0) | bit
+        evict = max(0, len(self.last) - capacity)
+        if not evict:
+            return []
+
+        def priority(token):
+            last = self.last[token]
+            age = self.tick - last
+            # Shared physical rows remain active if any observed owner is active.
+            if self.mode == "pause" and not (self.claims[token] & active):
+                age = 4 * age + 3
+            return -age, last, token
+
+        victims = sorted(self.last, key=priority)[:evict]
+        for token in victims:
+            self.invalidate(token)
+        return victims
+
+
 class HostLayer:
     def __init__(self, size, heads, dim, dtype, device, capacity):
         self.k = torch.zeros((size, heads, dim), dtype=dtype, pin_memory=True)
@@ -219,6 +268,10 @@ class HostLayer:
         self.resident = OrderedDict()  # physical pool slot -> hot-buffer slot
         self.free = deque(range(capacity))
         self.pending = None
+        mode = os.getenv("KEYE_HORIZON_TURN_POLICY")
+        if mode not in {None, "lru", "pause"} or (mode and not capacity):
+            raise ValueError("Live turn policy needs a positive HostLayer cache and lru or pause")
+        self.turn_residency = TurnResidency(mode) if mode else None
 
     def write(self, slots, k, v):
         ids = slots.tolist()
@@ -229,6 +282,8 @@ class HostLayer:
         self.k[slots] = k.reshape_as(self.k[slots]).cpu()
         self.v[slots] = v.reshape_as(self.v[slots]).cpu()
         for token in ids:
+            if self.turn_residency is not None:
+                self.turn_residency.invalidate(token)
             hot = self.resident.pop(token, None)
             if hot is not None:
                 self.free.append(hot)
@@ -318,7 +373,25 @@ class HostLayer:
                 stage_k[output_rows] = cpu_k.to(self.device, non_blocking=True)
                 stage_v[output_rows] = cpu_v.to(self.device, non_blocking=True)
         with span(batch, layer_id, "kv_cache_update"):
-            if self.capacity:
+            if self.turn_residency is not None:
+                victims = self.turn_residency.choose(slots, batch.rids, self.capacity)
+                for token in victims:
+                    hot = self.resident.pop(token, None)
+                    if hot is not None:
+                        self.free.append(hot)
+                sources = {token: i for i, token in enumerate(flat_ids) if token >= 0}
+                updates = {}
+                for token in sorted(sources.keys() & self.turn_residency.last.keys()):
+                    if token not in self.resident:
+                        hot = self.free.popleft()
+                        self.resident[token] = hot
+                        updates[hot] = sources[token]
+                if updates:
+                    hot_rows = torch.tensor(list(updates), dtype=torch.long, device=self.device)
+                    source = torch.tensor(list(updates.values()), dtype=torch.long, device=self.device)
+                    self.hot_k[hot_rows] = stage_k[source]
+                    self.hot_v[hot_rows] = stage_v[source]
+            elif self.capacity:
                 # One batch is a simultaneous access. Break ties deterministically
                 # by physical slot ID, never by future access or predicted scores.
                 for token in sorted(set(selected)):
@@ -366,6 +439,11 @@ class HostLayer:
                     for rid, indices in zip(metadata["request_ids"], logical_indices, strict=True)
                 },
             })
+            if self.turn_residency is not None:
+                if remapped is None:
+                    remapped = torch.arange(flat.numel(), dtype=torch.int32).reshape_as(slots)
+                    remapped[slots < 0] = -1
+                return stage_k, stage_v, remapped.to(self.device)
             previous = getattr(batch, "_horizon_previous_selected", {})
             previous_physical = getattr(batch, "_horizon_previous_physical", {})
             steps = metadata["decode_steps"] or [None] * slots.shape[0]
