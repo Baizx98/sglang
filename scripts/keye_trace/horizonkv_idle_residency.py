@@ -23,7 +23,8 @@ POLICIES = ("lru", "lfu4", "guard4", "guard16", "lease256", "ready256", "lease51
             "priced-lru-start", "priced-guard-start", "priced-guard-start-high", "priced-guard-ready",
             "feedback-lru", "feedback-guard", "feedback-guard-flat",
             "admit-lru", "admit-guard", "admit-lru-ring", "admit-guard-ring",
-            "sleep-lru", "sleep-guard", "sleep-lru-no-ready", "sleep-lru-half", "sleep-lru-grace")
+            "sleep-lru", "sleep-guard", "sleep-lru-no-ready", "sleep-lru-half", "sleep-lru-grace",
+            "ttl4", "ttl16", "ttl32")
 EMPTY = np.empty(0, dtype=np.int32)
 ORACLE = None
 OFFLINE_HORIZONS = (1, 4, 16, 64)
@@ -289,6 +290,17 @@ def schedule(streams, batch, gap):
         now+=1
 
 
+def occupied_window(ticks, streams):
+    """End evaluation before the first session runs out of recorded turns."""
+    remaining = [len(turns) for turns in streams]
+    for tick in ticks:
+        for owner, _ in tick.end:
+            remaining[owner] -= 1
+        if min(remaining)==0:
+            break
+        yield tick
+
+
 def future_use(ticks, offsets, issue):
     """Label each access with the next access to the same physical version."""
     never = np.iinfo(np.int32).max
@@ -335,6 +347,7 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None, max_active=None, h
     adaptive=policy.startswith("feedback-")
     admit=policy.startswith("admit-")
     sleep=policy.startswith("sleep-")
+    ttl=int(policy[3:]) if policy.startswith("ttl") else 0
     ring=RecentPrefetch(issue*(max_active or len(sizes))) if policy.endswith("-ring") else None
     dense_admit=admit and ring is None
     price=policy.startswith("priced-") or adaptive
@@ -563,6 +576,13 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None, max_active=None, h
                         protected[:]=False
                         weight=.5 if policy=="sleep-lru-half" else .25
                         value=np.where(unavailable,weight,1)/(1+age)
+                if ttl:
+                    owners=owner[pool]
+                    since=dormant_since[owners]
+                    ready=np.isin(owners,list(event.ready))
+                    held=(since>=0) & ((t-since<ttl) | ready)
+                    value=real_last[pool]
+                    protected[:]=False
                 # Lease priority remains below the active true-reuse protection.
                 order=np.lexsort((pool,real_last[pool],value,held,protected))
                 if price and (audit is not None or feedback is not None):
@@ -620,7 +640,7 @@ def oracle_stream(ticks, sizes, issue, preserve):
 
 def work(task):
     (dataset, fold, group, sessions, layer, max_steps, dialogue,
-     oracle_only, policies, gaps, horizons, active_limit, capacities) = task
+     oracle_only, policies, gaps, horizons, active_limit, capacities, occupied_only) = task
     paired_dialogue = (bool(json.loads((dialogue/"capture-complete.json").read_text()).get("capture_lookahead"))
                        if dialogue else False)
     streams=[[record(r,layer,max_steps,dialogue,paired_dialogue) for r in rows]
@@ -632,10 +652,14 @@ def work(task):
     issue=0 if dialogue and not paired_dialogue else 512
     for gap in gaps:
         ticks=list(schedule(streams,batch,gap))
+        assert sum(len(x.run) for x in ticks)==sum(len(call.frames) for calls in streams for call in calls)
+        assert sum(len(x.start) for x in ticks)==sum(map(len,streams))
+        if occupied_only:
+            ticks=list(occupied_window(ticks,streams))
+            if not ticks:
+                raise ValueError("No complete ticks before the first session exhausts its trace")
         actual=sum(len(x.run) for x in ticks)
-        assert actual==sum(len(call.frames) for calls in streams for call in calls)
         starts=sum(len(x.start) for x in ticks)
-        assert starts==sum(map(len,streams))
         common=dict(dataset=dataset,split=fold,group=group,layer=layer,gap_ticks=gap,
                     sessions=len(sessions),batch=batch,issue=issue,calls=starts,ticks=len(ticks),
                     request_steps=actual)
@@ -676,6 +700,8 @@ def main():
     p.add_argument("--gaps",nargs="+",choices=("1","4","8","16","32","64","mixed","staggered"),
                    default=("4","32"))
     p.add_argument("--active-limit",type=int,default=4)
+    p.add_argument("--occupied-only",action="store_true",
+                   help="Stop evaluation before any session exhausts its recorded turns")
     p.add_argument("--capacities",nargs="+",type=int,default=(2048,4096))
     p.add_argument("--offline-horizons",nargs="+",type=int,choices=OFFLINE_HORIZONS,default=(),
                    help="Noncausal diagnostic: privilege true next use at most this many ticks away")
@@ -687,7 +713,8 @@ def main():
         p.error("--oracle-only and --offline-horizons are separate diagnostics")
     if cfg.active_limit<1 or min(cfg.capacities)<1:
         p.error("capacity and active request limit must be positive")
-    tasks=[task+(cfg.oracle_only,cfg.policies,gaps,cfg.offline_horizons,cfg.active_limit,cfg.capacities)
+    tasks=[task+(cfg.oracle_only,cfg.policies,gaps,cfg.offline_horizons,
+                cfg.active_limit,cfg.capacities,cfg.occupied_only)
            for task in cohort(cfg.agent,cfg.dialogue,cfg.layers,cfg.steps)
            if not cfg.datasets or task[0] in cfg.datasets]
     if not tasks or (cfg.datasets and {task[0] for task in tasks} != set(cfg.datasets)):
@@ -710,7 +737,7 @@ def main():
     save(cfg.out/"manifest.json",dict(layers=cfg.layers,captured_step_cap=cfg.steps,
          seed=SEED,rows=len(rows),policies=cfg.policies,oracle_only=cfg.oracle_only,
          gaps=cfg.gaps,offline_horizons=cfg.offline_horizons,active_limit=cfg.active_limit,
-         capacities=cfg.capacities,
+         capacities=cfg.capacities,occupied_only=cfg.occupied_only,
          agent=str(cfg.agent.resolve()),dialogue=str(cfg.dialogue.resolve()),code_sha=code_sha,
          groups={f"{d}-{f}-{g}":[n for n,_ in rows] for d,f,g,rows,*_ in tasks},
          dataset_digest={n:digest(cfg.agent/"cohort-v2"/f"{n}-requests.jsonl") for n in ("swe","bfcl")},

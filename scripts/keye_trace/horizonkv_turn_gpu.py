@@ -16,7 +16,7 @@ import triton.language as tl
 
 from horizonkv_activation_cache import digest, export, jsonl, prefix_length, save
 from horizonkv_admission_gpu import GPU, K, move_rows
-from horizonkv_idle_residency import Call, replay, schedule
+from horizonkv_idle_residency import Call, occupied_window, replay, schedule
 from horizonkv_packed_row import ELEMENTS, HEADS, HEAD_DIM, load_case, load_prediction
 from horizonkv_packed_row_gpu import pinned
 from sglang.srt.layers.attention.keye_dsa_sm80 import KeyeDSAWorkspace, keye_dsa_paged_attention
@@ -366,6 +366,8 @@ def main():
     p.add_argument("--repeats",type=int,default=5)
     p.add_argument("--inner",type=int,default=3)
     p.add_argument("--sessions",type=int,default=100)
+    p.add_argument("--ttl-baselines",action="store_true",help="Also compare three work-conserving session pins")
+    p.add_argument("--occupied-only",action="store_true",help="Cut the reported window before any session runs out")
     p.add_argument("--plan-only",action="store_true",help="Skip hardware use and export native-trace policy counters")
     p.add_argument("--verify-only",action="store_true",help="Verify the real GPU row and Attention paths without timing")
     cfg=p.parse_args()
@@ -373,6 +375,9 @@ def main():
         p.error("--plan-only and --verify-only are mutually exclusive")
     if cfg.sessions<3 or min(cfg.capacity,cfg.batch,cfg.repeats,cfg.inner)<1:
         p.error("require at least three sessions and positive batch, capacity and timing counts")
+    commit=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip()
+    hashes={name:digest(Path(__file__).with_name(name))
+            for name in ("horizonkv_turn_gpu.py","horizonkv_idle_residency.py")}
     meta=json.loads((cfg.capture/"capture-complete.json").read_text())
     assert meta["capture_lookahead"] and set(cfg.layers)<=set(meta["layers"])
     if not cfg.plan_only:
@@ -381,6 +386,7 @@ def main():
         # Verify the selected board, even on PyTorch builds with no UUID property.
         assert os.environ.get("CUDA_VISIBLE_DEVICES")==GPU
     cfg.out.mkdir(parents=True,exist_ok=True)
+    baselines=CLASSICS+("ttl4","ttl16","ttl32") if cfg.ttl_baselines else CLASSICS
     results, data, timings, rank_times = [], [], [], []
     for layer in cfg.layers:
         dataset, fixtures, words, prefix = fixture_groups(cfg.capture,layer,meta["steps"],cfg.sessions)
@@ -396,18 +402,21 @@ def main():
             path=DataPath(words,arena,current)
         for gap in cfg.gaps:
             ticks=list(schedule(streams,batch,int(gap) if gap.isdecimal() else gap))
+            if cfg.occupied_only:
+                ticks=list(occupied_window(ticks,streams))
+                assert ticks
             scenario=dict(dataset=dataset,batch=batch,capacity_per_active_request=cfg.capacity,layer=layer,
                           gap_ticks=gap,issue=ISSUE,sessions=len(fixtures),persistent_rows=cap,
                           transient_rows=arena-cap,current_seed_rows=len(current))
-            scores = {m:replay(ticks,sizes,cap,ISSUE,m)[0] for m in (*CLASSICS,CANDIDATE)}
+            scores = {m:replay(ticks,sizes,cap,ISSUE,m)[0] for m in (*baselines,CANDIDATE)}
             for policy,stats in scores.items():
                 data.append(dict(scenario,policy=policy,**prefix,**stats))
             if not cfg.plan_only:
-                best=min(CLASSICS,key=lambda mode:(scores[mode]["prefetch_loads"]+scores[mode]["demand_loads"],
+                best=min(baselines,key=lambda mode:(scores[mode]["prefetch_loads"]+scores[mode]["demand_loads"],
                                                   scores[mode]["demand_loads"]))
                 plans={}
                 baseline_outputs=None
-                for mode in (*CLASSICS,CANDIDATE):
+                for mode in (*baselines,CANDIDATE):
                     plan, ranks, stats = build_plan(ticks,fixtures,sizes,cap,arena,current_slots,mode)
                     assert scores[mode]==stats
                     checked, outputs=path.verify(plan,words,baseline_outputs)
@@ -433,8 +442,7 @@ def main():
             export(cfg.out/"rank-timing.csv",rank_times)
     save(cfg.out/"manifest.json",dict(config=vars(cfg) | {"capture":str(cfg.capture),"out":str(cfg.out)},
          selection_sha256=digest(cfg.capture/"selection.json"),
-         code_sha256=digest(Path(__file__)),
-         commit=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip(),
+         source_sha256=hashes,commit=commit,
          gpu=None if cfg.plan_only else GPU, seed=SEED, payload="raw BF16, exact recorded Top-k",
          contract="CPU causal retention plans drive GPU gathers and production sparse attention; timing excludes "
                   "policy lookup/commit, Indexer, launch scheduling and tool wait; phase probe uses events per tick."))
