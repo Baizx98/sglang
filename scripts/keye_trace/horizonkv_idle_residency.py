@@ -25,6 +25,7 @@ POLICIES = ("lru", "lfu4", "guard4", "guard16", "lease256", "ready256", "lease51
             "admit-lru", "admit-guard", "admit-lru-ring", "admit-guard-ring")
 EMPTY = np.empty(0, dtype=np.int32)
 ORACLE = None
+OFFLINE_HORIZONS = (1, 4, 16, 64)
 
 
 @dataclass
@@ -282,7 +283,22 @@ def schedule(streams, batch, gap):
         now+=1
 
 
-def replay(ticks, sizes, capacity, issue, policy, audit=None, max_active=None):
+def future_use(ticks, offsets, issue):
+    """Label each access with the next access to the same physical version."""
+    never = np.iinfo(np.int32).max
+    following = np.full(offsets[-1], never, dtype=np.int32)
+    frames = []
+    for event in reversed(ticks):
+        union = np.concatenate([
+            np.union1d(d, p[:issue]) + offsets[owner] for owner, _, d, p in event.run])
+        frames.append((union, following[union]))
+        following[union] = event.step
+        for owner, prefix in event.start:
+            following[offsets[owner]+prefix:offsets[owner+1]] = never
+    return list(reversed(frames))
+
+
+def replay(ticks, sizes, capacity, issue, policy, audit=None, max_active=None, horizon=None):
     offsets=np.cumsum([0]+sizes,dtype=np.int32)
     n=int(offsets[-1])
     resident=np.zeros(n,dtype=bool)
@@ -318,6 +334,10 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None, max_active=None):
     feedback=RetentionFeedback(shared=policy.endswith("-flat")) if adaptive else None
     pref_last=np.full(n,-2,dtype=np.int32) if dense_admit else None
     pref_repeat=np.zeros(n,dtype=bool) if dense_admit else None
+    if horizon is not None:
+        assert policy in ("lru", "guard4") and feedback is None and not admit
+        oracle_frames=future_use(ticks,offsets,issue)
+        oracle_next=np.full(n,np.iinfo(np.int32).max,dtype=np.int32)
     bitmap=EarlyReturnHistory(sizes) if (price or policy=="bitmap-expire") else None
     budget_meta=0
     if policy=="lease256-charged":
@@ -336,7 +356,7 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None, max_active=None):
     half=16 if policy=="guard16" else 4
     p95=[]
     last_tick=-1
-    for event in ticks:
+    for frame,event in enumerate(ticks):
         t=event.step
         hints[prior_hints]=0
         current_hints=[]
@@ -423,6 +443,10 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None, max_active=None):
             feedback.observe(t,np.concatenate(observed_prefetch),np.concatenate(observed_demand))
         if ring is not None:
             resident[ring.advance(np.concatenate(observed_prefetch),t,t-last_tick)]=True
+        if horizon is not None:
+            accessed,next_use=oracle_frames[frame]
+            oracle_next[accessed]=next_use
+            resident[accessed[next_use-t<=horizon]]=True
         last_tick=t
         p95.append(phase0)
         prior_hints=np.concatenate(current_hints) if current_hints else EMPTY
@@ -524,6 +548,10 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None, max_active=None):
                         up=selected[np.isin(selected,promoted)][::-1]
                         down=original[np.isin(original,displaced)]
                         feedback.remember(t,up,down,dormant_since[owner[up]]<0)
+            if horizon is not None:
+                distance=oracle_next[pool[order]]-t
+                priority=np.where(distance<=horizon,-distance,-horizon-1)
+                order=order[np.argsort(priority,kind="stable")]
             killed=pool[order[:excess]]
             resident[killed]=False
             discarded[killed]=True
@@ -557,7 +585,7 @@ def oracle_stream(ticks, sizes, issue, preserve):
 
 
 def work(task):
-    dataset, fold, group, sessions, layer, max_steps, dialogue, oracle_only, policies, gaps = task
+    dataset, fold, group, sessions, layer, max_steps, dialogue, oracle_only, policies, gaps, horizons = task
     paired_dialogue = (bool(json.loads((dialogue/"capture-complete.json").read_text()).get("capture_lookahead"))
                        if dialogue else False)
     streams=[[record(r,layer,max_steps,dialogue,paired_dialogue) for r in rows]
@@ -589,6 +617,13 @@ def work(task):
                 stats, tail, charge=replay(ticks,sizes,cap*batch,issue,mode,max_active=batch)
                 rows.append(dict(common,capacity_per_active_request=cap,policy=mode,
                                  metadata_rows=charge,p95_demand_loads=tail,**stats))
+            if horizons:
+                for mode in ("lru", "guard4"):
+                    for horizon in horizons:
+                        stats,tail,charge=replay(ticks,sizes,cap*batch,issue,mode,horizon=horizon)
+                        rows.append(dict(common,capacity_per_active_request=cap,
+                                         policy=f"offline-{mode}-next{horizon}",metadata_rows=charge,
+                                         p95_demand_loads=tail,**stats))
     return rows
 
 
@@ -604,11 +639,15 @@ def main():
     p.add_argument("--policies",nargs="+",choices=POLICIES,default=POLICIES)
     p.add_argument("--datasets",nargs="+",help="Replay only the named datasets")
     p.add_argument("--gaps",nargs="+",choices=("4","32","mixed"),default=("4","32"))
+    p.add_argument("--offline-horizons",nargs="+",type=int,choices=OFFLINE_HORIZONS,default=(),
+                   help="Noncausal diagnostic: privilege true next use at most this many ticks away")
     cfg=p.parse_args()
     code_sha=digest(Path(__file__))
     commit=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip()
     gaps=tuple(int(gap) if gap.isdecimal() else gap for gap in cfg.gaps)
-    tasks=[task+(cfg.oracle_only,cfg.policies,gaps)
+    if cfg.oracle_only and cfg.offline_horizons:
+        p.error("--oracle-only and --offline-horizons are separate diagnostics")
+    tasks=[task+(cfg.oracle_only,cfg.policies,gaps,cfg.offline_horizons)
            for task in cohort(cfg.agent,cfg.dialogue,cfg.layers,cfg.steps)
            if not cfg.datasets or task[0] in cfg.datasets]
     if not tasks or (cfg.datasets and {task[0] for task in tasks} != set(cfg.datasets)):
@@ -630,7 +669,7 @@ def main():
     export(cfg.out/("turn-idle-oracle.csv" if cfg.oracle_only else "turn-idle-residency.csv"),rows)
     save(cfg.out/"manifest.json",dict(layers=cfg.layers,captured_step_cap=cfg.steps,
          seed=SEED,rows=len(rows),policies=cfg.policies,oracle_only=cfg.oracle_only,
-         gaps=cfg.gaps,
+         gaps=cfg.gaps,offline_horizons=cfg.offline_horizons,
          agent=str(cfg.agent.resolve()),dialogue=str(cfg.dialogue.resolve()),code_sha=code_sha,
          groups={f"{d}-{f}-{g}":[n for n,_ in rows] for d,f,g,rows,*_ in tasks},
          dataset_digest={n:digest(cfg.agent/"cohort-v2"/f"{n}-requests.jsonl") for n in ("swe","bfcl")},
