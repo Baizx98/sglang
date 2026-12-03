@@ -177,6 +177,9 @@ class Input:
     query: torch.Tensor
     gold: torch.Tensor
     reference: np.ndarray
+    historical: int
+    any_paused: bool
+    current_owner_paused: bool
 
 
 def native_inputs(ticks, fixtures, current_slots):
@@ -207,11 +210,14 @@ def native_inputs(ticks, fixtures, current_slots):
         paused=idle.copy()
         paused[list(event.ready)]=False
         reference=np.stack(demands).astype(np.int32)
+        current_ids=np.asarray(curr,dtype=np.int32)
+        historical=int(np.count_nonzero((reference>=0)&(reference!=current_ids[:,None])))
         inputs.append(Input(event.step, "startup" if any(s<4 for _,s,_,_ in event.run) else "steady",
             device(np.concatenate(retired) if retired else np.empty(0,dtype=np.int32)),
-            device(np.concatenate(pref)),device(reference),device(np.asarray(curr,dtype=np.int32)),
+            device(np.concatenate(pref)),device(reference),device(current_ids),
             device(np.asarray(places,dtype=np.int32)),device(paused),device(torch.stack(queries)),
-            torch.stack(gold),reference))
+            torch.stack(gold),reference,historical,bool(paused.any()),
+            any(paused[who] for who,_,_,_ in event.run)))
     return inputs
 
 
@@ -227,7 +233,7 @@ def metadata_budget(rows, capacity, transient, batch, last_tick, overlap=False):
 
 
 class Online:
-    def __init__(self, words, owners, capacity, transient, batch, last_tick, current_ids, overlap):
+    def __init__(self,words,owners,capacity,transient,batch,last_tick,current_ids,overlap,skip):
         self.group_bins,self.id_bins,self.charged=metadata_budget(
             len(words),capacity,transient,batch,last_tick,overlap)
         self.capacity=capacity-self.charged
@@ -236,6 +242,7 @@ class Online:
             raise ValueError("Common cache metadata does not fit the nominal capacity")
         self.nrows=len(words)
         self.stage_prefetch=batch*ISSUE
+        self.skip=skip
         self.path=DataPath(words,self.arena,current_ids)
         self.owner=device(owners)
         self.map=torch.empty(len(words),dtype=torch.int32,device="cuda")
@@ -276,6 +283,13 @@ class Online:
         copy_rows[(triton.cdiv(source.numel(),8),)](
             *self.path.host,*self.path.pool,ids,slots,source.numel(),ELEMENTS//2,8)
 
+    def use_pause(self,s):
+        if not self.skip:
+            return True
+        # When enough unpaused rows were consumed at this tick to fill the
+        # pool, both rankings keep the same set of most recent rows.
+        return s.any_paused and (s.current_owner_paused or s.historical<self.capacity)
+
     def step(self,s,sleep,audit=False):
         if len(s.retired):
             invalidate[(triton.cdiv(len(s.retired),256),)](
@@ -298,7 +312,7 @@ class Online:
         result=self.path.attend(SimpleNamespace(query=s.query,selected=selection))
         grid=(triton.cdiv(self.arena,512),)
         count_groups[grid](self.slots,self.last,self.owner,s.paused,self.bins,self.groups,
-                          self.arena,s.tick,self.group_bins,sleep,512,num_warps=4)
+                          self.arena,s.tick,self.group_bins,sleep and self.use_pause(s),512,num_warps=4)
         group_cut[(1,)](self.bins,self.cut,self.tied,self.free_count,self.capacity,self.group_bins)
         count_ids[grid](self.slots,self.groups,self.cut,self.id_hist,self.arena,
                        self.group_bins,self.id_bins,128,512,num_warps=4)
@@ -414,6 +428,8 @@ def main():
                    help="Replay additional policy controls on CPU with the same online metadata charge")
     p.add_argument("--overlap-prefetch",action="store_true",
                    help="Run the same prefetched rows on a second stream before the consumer")
+    p.add_argument("--branch-skip",action="store_true",
+                   help="Skip pause weighting when it cannot change the eviction order")
     cfg=p.parse_args()
     if min(cfg.batch,cfg.capacity,cfg.repeats,cfg.inner)<1:
         p.error("batch, capacity and timing counts must be positive")
@@ -456,9 +472,11 @@ def main():
                     results.append(dict(row,policy=mode,**checks))
                 print(layer,gap,"controls complete",flush=True)
                 continue
-            cache=Online(words,owner,nominal,transient,batch,ticks[-1].step,current,cfg.overlap_prefetch)
+            cache=Online(words,owner,nominal,transient,batch,ticks[-1].step,current,
+                         cfg.overlap_prefetch,cfg.branch_skip)
             curr_slots={x:cache.arena+i for i,x in enumerate(current)}
             inputs=native_inputs(ticks,fixtures,curr_slots)
+            row["pause_weighted_ticks"]=sum(cache.use_pause(s) for s in inputs)
             for sleep in (False,True):
                 checks=validate(cache,inputs,ticks,fixtures,words,sleep)
                 results.append(dict(row,policy=CANDIDATE if sleep else "lru",**checks))
