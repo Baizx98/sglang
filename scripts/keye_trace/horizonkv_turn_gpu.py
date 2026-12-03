@@ -407,7 +407,7 @@ def main():
                                                   scores[mode]["demand_loads"]))
                 plans={}
                 baseline_outputs=None
-                for mode in dict.fromkeys(("lru",best,CANDIDATE)):
+                for mode in (*CLASSICS,CANDIDATE):
                     plan, ranks, stats = build_plan(ticks,fixtures,sizes,cap,arena,current_slots,mode)
                     assert scores[mode]==stats
                     checked, outputs=path.verify(plan,words,baseline_outputs)
