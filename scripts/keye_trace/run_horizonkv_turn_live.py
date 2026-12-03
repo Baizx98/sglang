@@ -56,6 +56,13 @@ def launch(root, mode, cfg, schedule):
     if cfg.device_cache:
         opts.update(KEYE_HORIZON_TURN_GPU="1",KEYE_HORIZON_TURN_BATCH="4",
                     KEYE_HORIZON_TURN_TICKS=str(sum(r["decode_steps"] for w in schedule for r in w)+1))
+    if cfg.dynamic:
+        turns=defaultdict(list)
+        for req in schedule[0]:
+            turns[req["owner"]].append(req["rid"])
+        path=root/"turn-schedule.json"
+        save(path,turns)
+        opts["KEYE_HORIZON_TURN_SCHEDULE"]=str(path)
     env.update(opts)
     cmd=[sys.executable,"-m","sglang.launch_server","--model-path",
          "/Tan/model/Keye-VL-2.0-30B-A3B","--trust-remote-code","--host","127.0.0.1",
@@ -192,6 +199,8 @@ def main():
     p.add_argument("--device-cache",action="store_true",help="Use live GPU lookup, ranking and row copies")
     p.add_argument("--prime",action="store_true",
                    help="Prefill all but the final page before timing each distinct four-request wave")
+    p.add_argument("--dynamic",action="store_true",
+                   help="Run all turns through the deterministic Decode-clock admission gate")
     p.add_argument("--mode",choices=(*MODES,"both","audit"),default="both")
     cfg=p.parse_args()
     cfg.out=cfg.out.resolve()
@@ -199,9 +208,17 @@ def main():
     source=cfg.capture/"requests.jsonl"
     if cfg.steps<1 or cfg.tail_steps<0:
         p.error("steps must be positive and tail steps nonnegative")
+    if cfg.dynamic and not (cfg.device_cache and cfg.prime):
+        p.error("--dynamic requires --device-cache and --prime")
     schedule=waves(source,cfg.steps,cfg.tail_steps)
+    if cfg.dynamic:
+        indexed=defaultdict(list)
+        for wave in schedule:
+            for req in wave:
+                indexed[req["owner"]].append(req)
+        schedule=[[req for _,turns in sorted(indexed.items()) for req in turns]]
     save(cfg.out/"frozen.json",dict(seed=SEED,source=digest(source),capacity=cfg.capacity,steps=cfg.steps,
-        tail_steps=cfg.tail_steps,prime=cfg.prime,device_cache=cfg.device_cache,
+        tail_steps=cfg.tail_steps,prime=cfg.prime,device_cache=cfg.device_cache,dynamic=cfg.dynamic,
         waves=[[{k:v for k,v in r.items() if k!="input_ids"} for r in w] for w in schedule]))
     for mode in MODES if cfg.mode=="both" else (() if cfg.mode=="audit" else (cfg.mode,)):
         launch(cfg.out/mode,mode,cfg,schedule)

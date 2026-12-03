@@ -316,6 +316,10 @@ class HostLayer:
             active = 0
             for owner in owners:
                 active |= owner
+            if os.getenv("KEYE_HORIZON_TURN_SCHEDULE"):
+                from .turn_schedule import ready_claims
+
+                active |= ready_claims()
             tag = batch._horizon_turn_owner_device = (
                 torch.tensor(owners,dtype=torch.int32,device=self.device),active)
         metadata = batch_metadata(
@@ -325,6 +329,7 @@ class HostLayer:
         if metadata is not None:
             physical = [s for s in slots.flatten().tolist() if s>=0]
             emit(dict(kind="physical_batch",layer_id=layer_id,**metadata,
+                      active_or_ready_mask=tag[1],
                       logical_selected=len(physical),physical_selected=len(set(physical)),
                       miss_copies=counts[0],prefetch_copies=counts[1],
                       prefetch_candidates=self.gpu_prefetch_fingerprint,staged_rows=slots.numel(),

@@ -1038,6 +1038,13 @@ class Scheduler(
         # The last forward batch
         self.last_batch: Optional[ScheduleBatch] = None
         self.forward_ct = 0
+        self.keye_turn_schedule = None
+        if turn_schedule := os.getenv("KEYE_HORIZON_TURN_SCHEDULE"):
+            from sglang.srt.layers.attention.keye_topk.turn_schedule import TurnSchedule
+
+            if not self.server_args.disable_overlap_schedule:
+                raise ValueError("Live turn replay requires the synchronous scheduler")
+            self.keye_turn_schedule = TurnSchedule(turn_schedule)
         self.return_health_check_ipcs: Deque[Optional[str]] = deque()
         self._pending_flush: Optional[Tuple[FlushCacheReqInput, float]] = None
         self.num_retracted_reqs: int = 0
@@ -1520,8 +1527,12 @@ class Scheduler(
 
             # Launch the current batch
             if batch:
+                if self.keye_turn_schedule is not None:
+                    self.keye_turn_schedule.before_decode(batch,self.waiting_queue)
                 result = self.run_batch(batch)
                 self.process_batch_result(batch, result)
+                if self.keye_turn_schedule is not None:
+                    self.keye_turn_schedule.after(batch)
             else:
                 # When the server is idle, do self-check and re-init some states.
                 self.on_idle()
@@ -2640,7 +2651,12 @@ class Scheduler(
             running_loras = {req.lora_id for req in self.running_batch.reqs}
 
         # Get requests from the waiting queue to a new prefill batch
-        for req in self.waiting_queue:
+        choices = self.waiting_queue
+        if self.keye_turn_schedule is not None:
+            choices = self.keye_turn_schedule.eligible(
+                choices, any(not req.finished() for req in self.running_batch.reqs)
+            )
+        for req in choices:
             if self.enable_lora and req.lora_id not in running_loras:
                 if self.enable_lora_overlap_loading:
                     # For overlapping loading of LoRA weights with computation, we will load each adapter one at a time,
