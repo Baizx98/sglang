@@ -165,10 +165,12 @@ class PinnedPointer:
 class LiveCache:
     """Finite-window single-device cache for opt-in live A/B experiments."""
 
-    def __init__(self,k,v,capacity,batch,width,max_ticks,device,sleep):
+    def __init__(self,k,v,capacity,batch,width,max_ticks,device,sleep,*,defer_commit=False):
         self.width=width
         self.batch=batch
         self.sleep=sleep
+        self.defer_commit = defer_commit
+        self.pending_commit = None
         self.max_ticks=max_ticks
         self.tick=0
         self.rows=len(k)
@@ -224,7 +226,8 @@ class LiveCache:
         copy_rows[(triton.cdiv(n,8),)](*self.host,self.k,self.v,src,dst,n,self.head_width,8)
 
     def issue(self,ids):
-        if self.pending is not None or ids.numel()>self.batch*self.width:
+        if (self.pending is not None or self.pending_commit is not None
+                or ids.numel() > self.batch*self.width):
             raise RuntimeError("Invalid pending live turn prefetch")
         self._reserve(ids,self.pref,0)
         origin=torch.cuda.current_stream()
@@ -234,6 +237,8 @@ class LiveCache:
         self.pending=ids.numel()
 
     def stage(self,ids,owners,active,audit):
+        if self.pending_commit is not None:
+            raise RuntimeError("Previous live turn cache commit is still pending")
         if ids.shape[0]>self.batch or ids.shape[1]!=2048 or self.tick>=self.max_ticks:
             raise RuntimeError("Live turn cache exceeded its configured batch or tick budget")
         n=ids.numel()
@@ -245,6 +250,22 @@ class LiveCache:
         if pref is not None:
             torch.cuda.current_stream().wait_stream(self.stream)
             self.pending=None
+        if self.defer_commit:
+            self.pending_commit = active
+        else:
+            self._commit(active)
+        counts=None
+        if audit:
+            counts=(int((self.need[1][:n]>=0).sum()),int((self.pref[1][:pref]>=0).sum()) if pref else 0)
+        return self.k,self.v,selected.reshape_as(ids),counts
+
+    def finish_decode(self, completed):
+        if self.pending_commit is None:
+            raise RuntimeError("No staged live turn cache to commit")
+        self._commit(self.pending_commit & ~completed)
+        self.pending_commit = None
+
+    def _commit(self, active):
         grid=(triton.cdiv(self.arena,512),)
         count_groups[grid](self.slot_ids,self.last,self.claims,active,self.bins,self.groups,self.arena,
                           self.tick,self.group_bins,self.sleep,512,CLAIMS=True)
@@ -256,7 +277,3 @@ class LiveCache:
         commit[grid](self.slot_ids,self.groups,self.map,self.cut,self.cutid,self.free,self.free_count,
                      self.arena,self.group_bins,512)
         self.tick+=1
-        counts=None
-        if audit:
-            counts=(int((self.need[1][:n]>=0).sum()),int((self.pref[1][:pref]>=0).sum()) if pref else 0)
-        return self.k,self.v,selected.reshape_as(ids),counts

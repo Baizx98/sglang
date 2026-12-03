@@ -56,6 +56,8 @@ def launch(root, mode, cfg, schedule):
     if cfg.device_cache:
         opts.update(KEYE_HORIZON_TURN_GPU="1",KEYE_HORIZON_TURN_BATCH="4",
                     KEYE_HORIZON_TURN_TICKS=str(sum(r["decode_steps"] for w in schedule for r in w)+1))
+    if cfg.defer_eviction:
+        opts["KEYE_HORIZON_TURN_DEFER_COMMIT"] = "1"
     if cfg.dynamic:
         turns=defaultdict(list)
         for req in schedule[0]:
@@ -77,7 +79,7 @@ def launch(root, mode, cfg, schedule):
         server=subprocess.Popen(cmd,env=env,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
     url=f"http://127.0.0.1:{cfg.port}"
     try:
-        deadline=time.monotonic()+720
+        deadline=time.monotonic()+cfg.startup_timeout
         while time.monotonic()<deadline:
             if server.poll() is not None:
                 raise RuntimeError(f"Server exited with {server.returncode}; see {root/'server.log'}")
@@ -120,11 +122,13 @@ def run_waves(url,root,mode,cfg,schedule):
                    for r,req in zip(response,requests,strict=True))
         save(root/f"response-{wave}.json",response)
         print(mode,wave,"cached",[r["meta_info"].get("cached_tokens") for r in response],flush=True)
-    goal=48*sum(r["decode_steps"] for wave in schedule for r in wave)
+    steps = sum(r["decode_steps"] for wave in schedule for r in wave)
     for _ in range(100):
         path=root/"probe/probe_rank_00.jsonl"
         rows=list(jsonl(path)) if path.exists() else []
-        if sum(len(x["request_ids"]) for x in rows if x["kind"]=="physical_batch")==goal:
+        frames = sum(len(x["request_ids"]) for x in rows if x["kind"] == "physical_batch")
+        commits = sum(len(x["request_ids"]) for x in rows if x["kind"] == "turn_commit")
+        if frames == 48*steps and (not cfg.defer_eviction or commits == steps):
             return
         time.sleep(1)
     raise RuntimeError("Incomplete layer probes")
@@ -137,22 +141,27 @@ def interrupted(_signal,_frame):
 def data(path):
     rows={}
     timings={}
+    commits = {}
     allocation = None
     for item in jsonl(path/"probe/probe_rank_00.jsonl"):
         if item["kind"] == "allocation":
             assert allocation is None
             allocation = item
-        if item["kind"] not in ("physical_batch","span"):
+        kind = item["kind"]
+        if kind not in ("physical_batch", "span", "turn_commit"):
             continue
         key=tuple(sorted(zip(item["request_ids"],item["decode_steps"],strict=True)))
-        table,k=(rows,(item["layer_id"],key)) if item["kind"]=="physical_batch" else (timings,key)
+        if kind == "physical_batch":
+            table, k = rows, (item["layer_id"], key)
+        else:
+            table, k = (commits if kind == "turn_commit" else timings), key
         assert k not in table
         table[k]=item
     assert allocation is not None
-    return rows,timings,allocation
+    return rows, timings, commits, allocation
 
 
-def audit(root, schedule):
+def audit(root, schedule, deferred=False):
     by_wave={r["rid"]:wave for wave,g in enumerate(schedule) for r in g}
     for wave,_ in enumerate(schedule):
         a,b=(json.loads((root/m/f"response-{wave}.json").read_text()) for m in MODES)
@@ -160,10 +169,15 @@ def audit(root, schedule):
             assert x["output_ids"]==y["output_ids"]
             assert x["meta_info"]["output_token_logprobs"]==y["meta_info"]["output_token_logprobs"]
             assert x["meta_info"]["cached_tokens"]==y["meta_info"]["cached_tokens"]
-    (left,lt,allocation),(right,rt,right_allocation)=(data(root/m) for m in MODES)
+    (left,lt,lc,allocation),(right,rt,rc,right_allocation)=(data(root/m) for m in MODES)
     if left.keys()!=right.keys() or tuple(lt)!=tuple(rt):
         raise ValueError("Actual live batches or their order differed; no paired comparison")
     assert allocation == right_allocation, "The live arms used different cache allocations"
+    if deferred:
+        assert tuple(lc) == tuple(rc) == tuple(lt), "Every matched Decode batch must commit"
+        assert all(lc[k]["completed_owner_mask"] == rc[k]["completed_owner_mask"] for k in lc)
+    else:
+        assert not lc and not rc
     gpu_cache = allocation["gpu_cache_metadata_bytes"] > 0
     previous_saturated = {}
     rows,times=[],[]
@@ -181,7 +195,8 @@ def audit(root, schedule):
         assert not remainder
         # In both policies all current consumers are active. When they fill
         # the pool, both commits keep only those rows, with the same ID tie.
-        saturated = gpu_cache and a["physical_selected"] >= resident_capacity
+        completed = lc[key]["completed_owner_mask"] if deferred else 0
+        saturated = gpu_cache and not completed and a["physical_selected"] >= resident_capacity
         inherited_equal_cache = previous_saturated.get(layer, False)
         if inherited_equal_cache:
             assert a["miss_copies"] == b["miss_copies"], (layer, key, "post-saturation demand")
@@ -191,20 +206,27 @@ def audit(root, schedule):
             lru_demand=a["miss_copies"],pause_demand=b["miss_copies"],
             lru_prefetch=a["prefetch_copies"],pause_prefetch=b["prefetch_copies"],
             logical_rows=a["logical_selected"],physical_rows=a["physical_selected"],row_bytes=a["main_row_bytes"],
-            resident_capacity=resident_capacity,active_or_ready_mask=mask,
+            resident_capacity=resident_capacity,active_or_ready_mask=mask,completed_owner_mask=completed,
             saturates_resident=int(saturated),follows_saturated=int(inherited_equal_cache)))
     steps=sum(r["decode_steps"] for wave in schedule for r in wave)
     assert sum(r["batch"] for r in rows)==steps*48
     for key,a in lt.items():
         b=rt[key]
-        times.append(dict(wave=by_wave[key[0][0]],batch=len(key),max_step=max(s for _,s in key),
-                          lru_model_ms=a["cuda_stream_span_ms"],pause_model_ms=b["cuda_stream_span_ms"]))
+        timing = dict(wave=by_wave[key[0][0]],batch=len(key),max_step=max(s for _,s in key),
+                      lru_model_ms=a["cuda_stream_span_ms"],pause_model_ms=b["cuda_stream_span_ms"])
+        if deferred:
+            timing.update(lru_commit_ms=lc[key]["cuda_stream_span_ms"],
+                          pause_commit_ms=rc[key]["cuda_stream_span_ms"],
+                          lru_decode_with_commit_ms=lc[key]["end_from_model_ms"],
+                          pause_decode_with_commit_ms=rc[key]["end_from_model_ms"])
+        times.append(timing)
     export(root/"live-traffic.csv",rows)
     export(root/"live-timing.csv",times)
     save(root/"audit.json",dict(request_steps=steps,waves=len(schedule),requests=sum(map(len,schedule)),
         matched_layer_batches=len(rows),matched_model_steps=len(times),fixed_prefetch=512,
         same_all_target_selection=True,same_logits_for_generated_tokens=True,
         same_cached_prefix_counts=True,
+        matched_deferred_commits=len(lc),
         matched_owner_mask_frames=sum(r["active_or_ready_mask"] >= 0 for r in rows),
         saturated_commits=sum(r["saturates_resident"] for r in rows),
         verified_equal_after_saturation=sum(r["follows_saturated"] for r in rows),
@@ -228,6 +250,10 @@ def main():
                    help="Prefill all but the final page before timing each distinct four-request wave")
     p.add_argument("--dynamic",action="store_true",
                    help="Run all turns through the deterministic Decode-clock admission gate")
+    p.add_argument("--defer-eviction", action="store_true",
+                   help="Commit GPU cache eviction after sampling and request completion")
+    p.add_argument("--startup-timeout", type=float, default=720,
+                   help="Maximum seconds to wait for the model worker")
     p.add_argument("--mode",choices=(*MODES,"both","audit"),default="both")
     cfg=p.parse_args()
     cfg.out=cfg.out.resolve()
@@ -237,6 +263,10 @@ def main():
         p.error("steps must be positive and tail steps nonnegative")
     if cfg.dynamic and not (cfg.device_cache and cfg.prime):
         p.error("--dynamic requires --device-cache and --prime")
+    if cfg.defer_eviction and not cfg.device_cache:
+        p.error("--defer-eviction requires --device-cache")
+    if cfg.startup_timeout <= 0:
+        p.error("--startup-timeout must be positive")
     schedule=waves(source,cfg.steps,cfg.tail_steps)
     if cfg.dynamic:
         indexed=defaultdict(list)
@@ -246,11 +276,12 @@ def main():
         schedule=[[req for _,turns in sorted(indexed.items()) for req in turns]]
     save(cfg.out/"frozen.json",dict(seed=SEED,source=digest(source),capacity=cfg.capacity,steps=cfg.steps,
         tail_steps=cfg.tail_steps,prime=cfg.prime,device_cache=cfg.device_cache,dynamic=cfg.dynamic,
+        defer_eviction=cfg.defer_eviction,startup_timeout=cfg.startup_timeout,
         waves=[[{k:v for k,v in r.items() if k!="input_ids"} for r in w] for w in schedule]))
     for mode in MODES if cfg.mode=="both" else (() if cfg.mode=="audit" else (cfg.mode,)):
         launch(cfg.out/mode,mode,cfg,schedule)
     if all((cfg.out/m/f"response-{len(schedule)-1}.json").exists() for m in MODES):
-        audit(cfg.out,schedule)
+        audit(cfg.out,schedule,deferred=cfg.defer_eviction)
 
 
 if __name__=="__main__":

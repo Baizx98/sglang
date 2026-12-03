@@ -16,11 +16,45 @@ from sglang.srt.layers.attention.keye_topk.horizonkv_probe import (
     _close_writer,
     span,
 )
+from sglang.srt.layers.attention.keye_topk.turn_gpu import LiveCache
+
+
+def verify_deferred_commit(device):
+    k = torch.randn(256, 4, 128, dtype=torch.bfloat16).pin_memory()
+    v = torch.randn_like(k).pin_memory()
+    owners = torch.tensor([1, 2], dtype=torch.int32, device=device)
+    for sleep, deferred in ((True, False), (False, True), (True, True)):
+        cache = LiveCache(k, v, 96, 2, 4, 4, device, sleep, defer_commit=deferred)
+        capacity = cache.capacity
+        old = torch.arange(capacity, dtype=torch.int32, device=device)
+        new = torch.arange(capacity, capacity*2, dtype=torch.int32, device=device)
+        new[0] = old[0]  # A shared row stays active if either owner can use it.
+        first = torch.full((2, 2048), -1, dtype=torch.int32, device=device)
+        first[0, :capacity] = old
+        cache.stage(first, owners, 1, False)
+        if deferred:
+            cache.finish_decode(0)
+        second = torch.full_like(first, -1)
+        second[1, :capacity] = new
+        cache.issue(new[1:2].contiguous())
+        hot_k, hot_v, selected, copies = cache.stage(second, owners, 3, True)
+        assert copies == (capacity-2, 1)
+        rows = selected[1, :capacity].long()
+        torch.testing.assert_close(hot_k[rows].cpu(), k[new.cpu().long()], atol=0, rtol=0)
+        torch.testing.assert_close(hot_v[rows].cpu(), v[new.cpu().long()], atol=0, rtol=0)
+        if deferred:
+            assert cache.tick == 1
+            cache.finish_decode(2)
+        expected = old if deferred and sleep else new
+        resident = torch.nonzero(cache.map[:-1] >= 0).flatten()
+        torch.testing.assert_close(resident, expected.long())
+        assert cache.tick == 2
 
 
 def main():
     torch.manual_seed(20261014)
     device = "cuda:0"
+    verify_deferred_commit(device)
     k = torch.randn(32, 2, 128, dtype=torch.bfloat16, device=device)
     v = torch.randn_like(k)
     q = torch.randn(2, 16, 128, dtype=torch.bfloat16, device=device)
@@ -186,7 +220,7 @@ def main():
             < 0.01
         )
     print(
-        f"PASS: {comparisons + 1} exact GPU attention comparisons; three slot-reuse checks; pre-update Miss coverage audit"
+        f"PASS: {comparisons + 1} exact GPU attention comparisons; deferred eviction, aliases, slot reuse and Miss coverage"
     )
 
 

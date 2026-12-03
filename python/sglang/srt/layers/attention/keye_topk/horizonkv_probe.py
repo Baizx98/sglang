@@ -281,7 +281,8 @@ class HostLayer:
                 raise ValueError("GPU turn storage requires an explicit turn policy")
             self.gpu = LiveCache(self.k,self.v,capacity,int(os.getenv("KEYE_HORIZON_TURN_BATCH","4")),
                                  prefetch_width,int(os.getenv("KEYE_HORIZON_TURN_TICKS","192")),
-                                 device,mode=="pause")
+                                 device,mode=="pause",
+                                 defer_commit=os.getenv("KEYE_HORIZON_TURN_DEFER_COMMIT") == "1")
             self.capacity = self.gpu.capacity
             self.hot_k,self.hot_v = self.gpu.k,self.gpu.v
             self.turn_residency = None
@@ -562,6 +563,9 @@ class HostStore:
         if capacity < 0 or (mode == "lru" and capacity == 0):
             raise ValueError("LRU cache token budget must be positive")
         ab = bool(os.getenv("KEYE_EVICTION_AB_DIR"))
+        deferred = os.getenv("KEYE_HORIZON_TURN_DEFER_COMMIT") == "1"
+        if deferred and os.getenv("KEYE_HORIZON_TURN_GPU") != "1":
+            raise ValueError("Deferred turn eviction requires the GPU turn cache")
         max_requests = int(os.getenv("KEYE_EVICTION_AB_MAX_REQUESTS", "1")) if ab else 1
         if ab and (capacity <= 0 or max_requests <= 0):
             raise ValueError("Eviction A/B requires positive per-request LRU and batch capacity")
@@ -619,6 +623,31 @@ class HostStore:
     def write(self, layer, loc, k, v):
         target = self.layers[layer-self.start_layer]
         target.write(loc.long() if target.gpu is not None else loc.long().cpu(),k,v)
+
+    def begin_decode_probe(self):
+        if not os.getenv("KEYE_HORIZON_PROBE_DIR"):
+            return None
+        event = torch.cuda.Event(enable_timing=True)
+        event.record()
+        return event
+
+    def finish_decode(self, requests, decode_start):
+        completed = 0
+        for req in requests:
+            if req.finished():
+                completed |= turn_owner(req.rid)
+        commit_start = self.begin_decode_probe()
+        # The layer arena and its transient rows are already reserved. Finish
+        # the commit before the next batch may reuse any of those slots.
+        for layer in self.layers:
+            layer.gpu.finish_decode(completed)
+        if commit_start is not None:
+            end = self.begin_decode_probe()
+            rids = [req.rid for req in requests]
+            emit(dict(kind="turn_commit", request_ids=rids,
+                      decode_steps=[_steps[rid]-1 for rid in rids],
+                      completed_owner_mask=completed),
+                 (commit_start, end, decode_start))
 
     def prefill(self, layer, metadata, token_slots):
         host = self.layers[layer - self.start_layer]

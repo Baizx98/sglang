@@ -1039,6 +1039,12 @@ class Scheduler(
         self.last_batch: Optional[ScheduleBatch] = None
         self.forward_ct = 0
         self.keye_turn_schedule = None
+        self.keye_turn_store = None
+        if os.getenv("KEYE_HORIZON_TURN_DEFER_COMMIT") == "1":
+            if (not self.server_args.disable_overlap_schedule or self.pp_size != 1
+                    or self.tp_size != 1 or not self.spec_algorithm.is_none()):
+                raise ValueError("Deferred Keye turn eviction requires synchronous single-device decoding")
+            self.keye_turn_store = self.token_to_kv_pool_allocator.get_kvcache().horizon_store
         if turn_schedule := os.getenv("KEYE_HORIZON_TURN_SCHEDULE"):
             from sglang.srt.layers.attention.keye_topk.turn_schedule import TurnSchedule
 
@@ -1529,8 +1535,12 @@ class Scheduler(
             if batch:
                 if self.keye_turn_schedule is not None:
                     self.keye_turn_schedule.before_decode(batch,self.waiting_queue)
+                turn_store = self.keye_turn_store if batch.forward_mode.is_decode() else None
+                decode_start = turn_store.begin_decode_probe() if turn_store is not None else None
                 result = self.run_batch(batch)
                 self.process_batch_result(batch, result)
+                if turn_store is not None:
+                    turn_store.finish_decode(batch.reqs, decode_start)
                 if self.keye_turn_schedule is not None:
                     self.keye_turn_schedule.after(batch)
             else:
