@@ -124,6 +124,37 @@ def lru_keys(Ids, Last, Owner, Paused, Keys, N, Tick, Span, BITS: tl.constexpr,
     tl.store(Keys+r, key, r<N)
 
 
+@triton.jit
+def keep_quotas(Hist, Paused, Keep, NOWNER, Span, Tick, Capacity,
+                APPLY_PAUSE: tl.constexpr, OWNERS: tl.constexpr, GROUPS: tl.constexpr):
+    owner = tl.arange(0,OWNERS)
+    group = tl.arange(0,GROUPS)
+    active_class = group % 2 == 1
+    inactive_class = group % 8 == 6
+    age = tl.where(active_class,group//2,(group//2-3)//4)
+    last = Tick-age
+    available = (last>=-1) & (last<=Tick)
+    if APPLY_PAUSE:
+        idle = tl.load(Paused+owner,owner<NOWNER,0).to(tl.int1)
+        eligible = tl.where(idle[:,None],inactive_class[None,:],active_class[None,:])
+    else:
+        eligible = active_class[None,:]
+    n = tl.load(Hist+owner[:,None]*Span+last[None,:]+1,
+                (owner[:,None]<NOWNER) & available[None,:] & eligible,0)
+    # A smaller group means newer effective age. On an age tie the
+    # dormant row has the newer real timestamp and wins that comparison.
+    total = tl.cumsum(tl.sum(n,axis=0),axis=0)
+    cutoff = tl.min(tl.where(total>=Capacity,group,GROUPS),axis=0)
+    ahead = tl.sum(tl.where(group[None,:]<cutoff,n,0),axis=1)
+    tied = tl.sum(tl.where(group[None,:]==cutoff,n,0),axis=1)
+    left = Capacity-tl.sum(ahead,axis=0)
+    # Logical row IDs occupy disjoint, increasing ranges by owner.
+    # The row ID tie therefore keeps the newest owner range first.
+    tied_after = tl.sum(tied,axis=0)-tl.cumsum(tied,axis=0)
+    quota = ahead+tl.minimum(tl.maximum(left-tied_after,0),tied)
+    tl.store(Keep+owner,quota,owner<NOWNER)
+
+
 @dataclass
 class RankInput:
     ids: torch.Tensor
@@ -134,6 +165,7 @@ class RankInput:
     tick: int
     bits: int
     span: int
+    histogram: torch.Tensor
 
     def write_keys(self, use_pause, scratch):
         n = len(self.ids)
@@ -148,6 +180,12 @@ class RankInput:
         self.write_keys(use_pause,scratch)
         threshold = torch.kthvalue(scratch,len(self.ids)-len(self.keep)+1).values
         return scratch>=threshold
+
+    def quotas(self,use_pause,scratch):
+        owners=len(self.paused)
+        keep_quotas[(1,)](self.histogram,self.paused,scratch,owners,self.span,self.tick,len(self.keep),
+            use_pause,triton.next_power_of_2(owners),triton.next_power_of_2(8*self.span),
+            num_warps=8)
 
 
 def device(array):
@@ -198,8 +236,11 @@ def build_plan(ticks, fixtures, sizes, capacity, arena, current_slots, mode):
                           np.concatenate(reference), torch.stack(gold)))
         resident = {r: available[r] for r in keep}
         if mode in ("lru", CANDIDATE) and len(pool)>len(keep) and event.step%8==0:
+            span=ticks[-1].step+2
+            hist=np.zeros((len(sizes),span),dtype=np.int32)
+            np.add.at(hist,(own,last+1),1)
             ranks.append(RankInput(device(pool), device(last), device(own), device(asleep), keep,
-                                   event.step, int(offsets[-1]).bit_length(), ticks[-1].step+2))
+                                   event.step, int(offsets[-1]).bit_length(), span, device(hist)))
 
     stats, _, charged = replay(ticks, sizes, capacity, ISSUE, mode, observe_commit=commit)
     assert charged==0
@@ -327,6 +368,11 @@ def verify_ranks(cases, use_pause):
         np.testing.assert_array_equal(np.sort(chosen),case.keep)
         kept = case.ids[case.keep_mask(use_pause,scratch)].cpu().numpy()
         np.testing.assert_array_equal(kept,case.keep)
+        quotas=torch.empty_like(case.paused,dtype=torch.int32)
+        case.quotas(use_pause,quotas)
+        owners=case.owner.cpu().numpy()
+        expected=np.bincount(owners[np.isin(case.ids.cpu().numpy(),case.keep)],minlength=len(case.paused))
+        np.testing.assert_array_equal(quotas.cpu().numpy(),expected)
         result += 1
     return result
 
@@ -337,7 +383,8 @@ def time_rank(cases, repeats):
         case=cases[index]
         scratch=torch.empty_like(case.ids,dtype=torch.int64)
         graphs={}
-        for phase in ("keys", "keys_and_topk", "keys_and_cutoff"):
+        quota_scratch=torch.empty_like(case.paused,dtype=torch.int32)
+        for phase in ("keys", "keys_and_topk", "keys_and_cutoff", "owner_quotas"):
             for paused in (False,True):
                 graph=torch.cuda.CUDAGraph()
                 case.choose(paused,scratch)
@@ -347,6 +394,8 @@ def time_rank(cases, repeats):
                             case.choose(paused,scratch)
                         elif phase=="keys_and_cutoff":
                             case.keep_mask(paused,scratch)
+                        elif phase=="owner_quotas":
+                            case.quotas(paused,quota_scratch)
                         else:
                             case.write_keys(paused,scratch)
                 graphs[phase,paused]=graph
@@ -380,9 +429,10 @@ def main():
     p.add_argument("--occupied-only",action="store_true",help="Cut the reported window before any session runs out")
     p.add_argument("--plan-only",action="store_true",help="Skip hardware use and export native-trace policy counters")
     p.add_argument("--verify-only",action="store_true",help="Verify the real GPU row and Attention paths without timing")
+    p.add_argument("--rank-only",action="store_true",help="Measure and verify eviction decision kernels only")
     cfg=p.parse_args()
-    if cfg.plan_only and cfg.verify_only:
-        p.error("--plan-only and --verify-only are mutually exclusive")
+    if sum((cfg.plan_only,cfg.verify_only,cfg.rank_only))>1:
+        p.error("Choose at most one of --plan-only, --verify-only and --rank-only")
     if cfg.sessions<3 or min(cfg.capacity,cfg.batch,cfg.repeats,cfg.inner)<1:
         p.error("require at least three sessions and positive batch, capacity and timing counts")
     commit=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip()
@@ -397,7 +447,7 @@ def main():
         assert os.environ.get("CUDA_VISIBLE_DEVICES")==GPU
     cfg.out.mkdir(parents=True,exist_ok=True)
     baselines=CLASSICS+("ttl4","ttl16","ttl32") if cfg.ttl_baselines else CLASSICS
-    results, data, timings, rank_times = [], [], [], []
+    results, data, timings, rank_times, rank_checks = [], [], [], [], []
     for layer in cfg.layers:
         dataset, fixtures, words, prefix = fixture_groups(cfg.capture,layer,meta["steps"],cfg.sessions)
         batch=min(len(fixtures)-1,cfg.batch)
@@ -408,7 +458,7 @@ def main():
         current=list(dict.fromkeys(int(x) for turns in fixtures for f in turns
                      for x in f.backing[f.call.prompt:]))
         current_slots={x:arena+i for i,x in enumerate(current)}
-        if not cfg.plan_only:
+        if not (cfg.plan_only or cfg.rank_only):
             path=DataPath(words,arena,current)
         for gap in cfg.gaps:
             ticks=list(schedule(streams,batch,int(gap) if gap.isdecimal() else gap))
@@ -421,7 +471,14 @@ def main():
             scores = {m:replay(ticks,sizes,cap,ISSUE,m)[0] for m in (*baselines,CANDIDATE)}
             for policy,stats in scores.items():
                 data.append(dict(scenario,policy=policy,**prefix,**stats))
-            if not cfg.plan_only:
+            if cfg.rank_only:
+                for mode in ("lru",CANDIDATE):
+                    _, ranks, stats=build_plan(ticks,fixtures,sizes,cap,arena,current_slots,mode)
+                    assert scores[mode]==stats
+                    checked=verify_ranks(ranks,mode==CANDIDATE)
+                    rank_checks.append(dict(scenario,policy=mode,checked=checked))
+                rank_times.extend(dict(scenario,**r) for r in time_rank(ranks,cfg.repeats))
+            elif not cfg.plan_only:
                 best=min(baselines,key=lambda mode:(scores[mode]["prefetch_loads"]+scores[mode]["demand_loads"],
                                                   scores[mode]["demand_loads"]))
                 plans={}
@@ -441,15 +498,17 @@ def main():
                     timings.extend(dict(scenario,selected_reference=best,**r)
                                    for r in graph_times(path,plans,cfg.repeats,cfg.inner))
             print(dataset,layer,gap,"passed",flush=True)
-        if not cfg.plan_only:
+        if not (cfg.plan_only or cfg.rank_only):
             del path, plans, plan, ranks
     export(cfg.out/"traffic.csv",data)
     if results:
         export(cfg.out/"verification.csv",results)
     if timings:
         export(cfg.out/"timing.csv",timings)
-        if rank_times:
-            export(cfg.out/"rank-timing.csv",rank_times)
+    if rank_times:
+        export(cfg.out/"rank-timing.csv",rank_times)
+    if rank_checks:
+        export(cfg.out/"rank-verification.csv",rank_checks)
     save(cfg.out/"manifest.json",dict(config=vars(cfg) | {"capture":str(cfg.capture),"out":str(cfg.out)},
          selection_sha256=digest(cfg.capture/"selection.json"),
          source_sha256=hashes,commit=commit,
