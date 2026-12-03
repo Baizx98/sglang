@@ -137,14 +137,19 @@ def interrupted(_signal,_frame):
 def data(path):
     rows={}
     timings={}
+    allocation = None
     for item in jsonl(path/"probe/probe_rank_00.jsonl"):
+        if item["kind"] == "allocation":
+            assert allocation is None
+            allocation = item
         if item["kind"] not in ("physical_batch","span"):
             continue
         key=tuple(sorted(zip(item["request_ids"],item["decode_steps"],strict=True)))
         table,k=(rows,(item["layer_id"],key)) if item["kind"]=="physical_batch" else (timings,key)
         assert k not in table
         table[k]=item
-    return rows,timings
+    assert allocation is not None
+    return rows,timings,allocation
 
 
 def audit(root, schedule):
@@ -155,9 +160,12 @@ def audit(root, schedule):
             assert x["output_ids"]==y["output_ids"]
             assert x["meta_info"]["output_token_logprobs"]==y["meta_info"]["output_token_logprobs"]
             assert x["meta_info"]["cached_tokens"]==y["meta_info"]["cached_tokens"]
-    (left,lt),(right,rt)=(data(root/m) for m in MODES)
-    if left.keys()!=right.keys() or lt.keys()!=rt.keys():
-        raise ValueError("Actual live batches differed; no paired timing or traffic comparison")
+    (left,lt,allocation),(right,rt,right_allocation)=(data(root/m) for m in MODES)
+    if left.keys()!=right.keys() or tuple(lt)!=tuple(rt):
+        raise ValueError("Actual live batches or their order differed; no paired comparison")
+    assert allocation == right_allocation, "The live arms used different cache allocations"
+    gpu_cache = allocation["gpu_cache_metadata_bytes"] > 0
+    previous_saturated = {}
     rows,times=[],[]
     for (layer,key),a in left.items():
         b=right[layer,key]
@@ -166,10 +174,25 @@ def audit(root, schedule):
         assert (a["prefetch_candidates"] is not None)==(layer>0)
         wave=by_wave[key[0][0]]
         assert all(by_wave[rid]==wave for rid,_ in key)
+        mask = a.get("active_or_ready_mask", -1)
+        assert mask == b.get("active_or_ready_mask", -1), (layer, key, "owner mask")
+        divisor = allocation["layer_count"] * a["main_row_bytes"]
+        resident_capacity, remainder = divmod(allocation["persistent_hbm_main_kv_bytes"], divisor)
+        assert not remainder
+        # In both policies all current consumers are active. When they fill
+        # the pool, both commits keep only those rows, with the same ID tie.
+        saturated = gpu_cache and a["physical_selected"] >= resident_capacity
+        inherited_equal_cache = previous_saturated.get(layer, False)
+        if inherited_equal_cache:
+            assert a["miss_copies"] == b["miss_copies"], (layer, key, "post-saturation demand")
+            assert a["prefetch_copies"] == b["prefetch_copies"], (layer, key, "post-saturation prefetch")
+        previous_saturated[layer] = saturated
         rows.append(dict(wave=wave,layer=layer,batch=len(key),max_step=max(s for _,s in key),
             lru_demand=a["miss_copies"],pause_demand=b["miss_copies"],
             lru_prefetch=a["prefetch_copies"],pause_prefetch=b["prefetch_copies"],
-            logical_rows=a["logical_selected"],physical_rows=a["physical_selected"],row_bytes=a["main_row_bytes"]))
+            logical_rows=a["logical_selected"],physical_rows=a["physical_selected"],row_bytes=a["main_row_bytes"],
+            resident_capacity=resident_capacity,active_or_ready_mask=mask,
+            saturates_resident=int(saturated),follows_saturated=int(inherited_equal_cache)))
     steps=sum(r["decode_steps"] for wave in schedule for r in wave)
     assert sum(r["batch"] for r in rows)==steps*48
     for key,a in lt.items():
@@ -181,8 +204,12 @@ def audit(root, schedule):
     save(root/"audit.json",dict(request_steps=steps,waves=len(schedule),requests=sum(map(len,schedule)),
         matched_layer_batches=len(rows),matched_model_steps=len(times),fixed_prefetch=512,
         same_all_target_selection=True,same_logits_for_generated_tokens=True,
-        same_cached_prefix_counts=True,hardware="single A6000, CPU-offloaded weights",
-        contract="Wave-paired full model HostStore. Probe timing is descriptive with CPU-offloaded weights."))
+        same_cached_prefix_counts=True,
+        matched_owner_mask_frames=sum(r["active_or_ready_mask"] >= 0 for r in rows),
+        saturated_commits=sum(r["saturates_resident"] for r in rows),
+        verified_equal_after_saturation=sum(r["follows_saturated"] for r in rows),
+        hardware="single A6000, CPU-offloaded weights",
+        contract="Paired full model HostStore. Probe timing is descriptive with CPU-offloaded weights."))
 
 
 def main():
