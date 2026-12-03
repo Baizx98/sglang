@@ -215,18 +215,21 @@ def native_inputs(ticks, fixtures, current_slots):
     return inputs
 
 
-def metadata_budget(rows, capacity, transient, batch, last_tick):
+def metadata_budget(rows, capacity, transient, batch, last_tick, overlap=False):
     groups=triton.next_power_of_2(5*(last_tick+1)+4)
     ids=triton.next_power_of_2(triton.cdiv(rows,128))
     # Common map, owner table, slot state, free lists, ranking workspace,
     # mapped rows and validation masks all share the nominal HBM budget.
     raw_bytes=(5*rows+20*(capacity+transient)+4*(groups+ids+4+3*batch*K)+batch*(K+ISSUE))
+    if overlap:
+        raw_bytes+=8*batch*ISSUE
     return groups,ids,triton.cdiv(raw_bytes,ELEMENTS*2)
 
 
 class Online:
-    def __init__(self, words, owners, capacity, transient, batch, last_tick, current_ids):
-        self.group_bins,self.id_bins,self.charged=metadata_budget(len(words),capacity,transient,batch,last_tick)
+    def __init__(self, words, owners, capacity, transient, batch, last_tick, current_ids, overlap):
+        self.group_bins,self.id_bins,self.charged=metadata_budget(
+            len(words),capacity,transient,batch,last_tick,overlap)
         self.capacity=capacity-self.charged
         self.arena=self.capacity+transient
         if self.capacity<=0:
@@ -246,6 +249,10 @@ class Online:
         self.selected=torch.empty((batch,K),dtype=torch.int32,device="cuda")
         self.copy_ids,self.copy_slots=[
             torch.empty(batch*K,dtype=torch.int32,device="cuda") for _ in range(2)]
+        self.copy_stream=torch.cuda.Stream() if overlap else None
+        self.pref_ids,self.pref_slots=(
+            [torch.empty(batch*ISSUE,dtype=torch.int32,device="cuda") for _ in range(2)]
+            if overlap else (self.copy_ids,self.copy_slots))
         self.audit_p=torch.empty(batch*ISSUE,dtype=torch.bool,device="cuda")
         self.audit_d=torch.empty(batch*K,dtype=torch.bool,device="cuda")
 
@@ -256,22 +263,39 @@ class Online:
         self.bins.zero_()
         self.id_hist.zero_()
 
+    def plan(self,source,s,audit,selected):
+        if selected:
+            flag,offset,ids,slots=self.audit_d,self.stage_prefetch,self.copy_ids,self.copy_slots
+        else:
+            flag,offset,ids,slots=self.audit_p,0,self.pref_ids,self.pref_slots
+        lookup[(triton.cdiv(source.numel(),256),)](
+            source,s.curr,s.curr_slots,self.free,self.map,self.slots,self.last,
+            self.selected,flag,ids,slots,s.tick,source.numel(),offset,selected,audit,256)
+
+    def transfer(self,source,ids,slots):
+        copy_rows[(triton.cdiv(source.numel(),8),)](
+            *self.path.host,*self.path.pool,ids,slots,source.numel(),ELEMENTS//2,8)
+
     def step(self,s,sleep,audit=False):
         if len(s.retired):
             invalidate[(triton.cdiv(len(s.retired),256),)](
                 s.retired,self.map,self.slots,len(s.retired),256)
-        # Read the current atlas and move only misses. The demand kernel
-        # observes the completed prefetch. Both share the same stream here.
-        path=self.path
-        for source,flag,offset in ((s.prefetch,self.audit_p,0),(s.demand,self.audit_d,self.stage_prefetch)):
-            lookup[(triton.cdiv(source.numel(),256),)](
-                source,s.curr,s.curr_slots,self.free,self.map,self.slots,self.last,
-                self.selected,flag,self.copy_ids,self.copy_slots,s.tick,source.numel(),offset,
-                offset!=0,audit,256)
-            copy_rows[(triton.cdiv(source.numel(),8),)](
-                *path.host,*path.pool,self.copy_ids,self.copy_slots,source.numel(),ELEMENTS//2,8)
+        self.plan(s.prefetch,s,audit,False)
+        if self.copy_stream is None:
+            self.transfer(s.prefetch,self.pref_ids,self.pref_slots)
+        else:
+            main=torch.cuda.current_stream()
+            # Reservation is visible to demand first. Prefetch and demand
+            # write disjoint slots, and the consumer must wait for both.
+            self.copy_stream.wait_stream(main)
+            with torch.cuda.stream(self.copy_stream):
+                self.transfer(s.prefetch,self.pref_ids,self.pref_slots)
+        self.plan(s.demand,s,audit,True)
+        self.transfer(s.demand,self.copy_ids,self.copy_slots)
+        if self.copy_stream is not None:
+            main.wait_stream(self.copy_stream)
         selection=self.selected[:len(s.demand)]
-        result=path.attend(SimpleNamespace(query=s.query,selected=selection))
+        result=self.path.attend(SimpleNamespace(query=s.query,selected=selection))
         grid=(triton.cdiv(self.arena,512),)
         count_groups[grid](self.slots,self.last,self.owner,s.paused,self.bins,self.groups,
                           self.arena,s.tick,self.group_bins,sleep,512,num_warps=4)
@@ -388,6 +412,8 @@ def main():
     p.add_argument("--inner",type=int,default=3)
     p.add_argument("--controls-only",action="store_true",
                    help="Replay additional policy controls on CPU with the same online metadata charge")
+    p.add_argument("--overlap-prefetch",action="store_true",
+                   help="Run the same prefetched rows on a second stream before the consumer")
     cfg=p.parse_args()
     if min(cfg.batch,cfg.capacity,cfg.repeats,cfg.inner)<1:
         p.error("batch, capacity and timing counts must be positive")
@@ -420,7 +446,8 @@ def main():
                 ticks=list(occupied_window(ticks,streams))
             nominal=cfg.capacity*batch
             transient=batch*(K+ISSUE)
-            _,_,charged=metadata_budget(len(words),nominal,transient,batch,ticks[-1].step)
+            _,_,charged=metadata_budget(len(words),nominal,transient,batch,
+                                         ticks[-1].step,cfg.overlap_prefetch)
             row=dict(dataset=dataset,layer=layer,gap=gap,batch=batch,capacity_per_request=cfg.capacity,
                      capacity_effective=nominal-charged,charged_rows=charged,ticks=len(ticks))
             if cfg.controls_only:
@@ -429,7 +456,7 @@ def main():
                     results.append(dict(row,policy=mode,**checks))
                 print(layer,gap,"controls complete",flush=True)
                 continue
-            cache=Online(words,owner,nominal,transient,batch,ticks[-1].step,current)
+            cache=Online(words,owner,nominal,transient,batch,ticks[-1].step,current,cfg.overlap_prefetch)
             curr_slots={x:cache.arena+i for i,x in enumerate(current)}
             inputs=native_inputs(ticks,fixtures,curr_slots)
             for sleep in (False,True):
@@ -444,7 +471,7 @@ def main():
     save(cfg.out/"manifest.json",dict(config=vars(cfg)|{"capture":str(cfg.capture),"out":str(cfg.out)},
          source_sha256=hashes,commit=commit_id,gpu=None if cfg.controls_only else GPU,seed=SEED,
          selection_sha256=digest(cfg.capture/"selection.json"),
-         contract="Live GPU metadata and copies + sparse Attention. Serial P512, no Indexer, real true "
+         contract="Live GPU metadata and copies + sparse Attention. Fixed P512, no Indexer, real true "
                   "selection and Radix KV. Same nominal budget. Time includes cache lookup, eviction and mapping."))
 
 
