@@ -71,7 +71,8 @@ def launch(root, mode, cfg, schedule):
          "--port",str(cfg.port),"--tp-size","1","--pp-size","1","--attention-backend","keye_sa",
          "--context-length","22528","--max-total-tokens","65536","--max-running-requests","4",
          "--chunked-prefill-size","4096","--mem-fraction-static",".90","--disable-cuda-graph",
-         "--disable-custom-all-reduce","--disable-overlap-schedule","--cpu-offload-gb","28",
+         "--disable-custom-all-reduce","--disable-overlap-schedule",
+         "--cpu-offload-gb",str(cfg.cpu_offload_gb),
          "--dtype","bfloat16","--random-seed",str(SEED),"--skip-server-warmup"]
     save(root/"launch.json",dict(devices=selected,command=cmd,environment=opts,
          commit=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip()))
@@ -254,6 +255,8 @@ def main():
                    help="Commit GPU cache eviction after sampling and request completion")
     p.add_argument("--startup-timeout", type=float, default=720,
                    help="Maximum seconds to wait for the model worker")
+    p.add_argument("--cpu-offload-gb", type=float, default=28,
+                   help="BF16 model weight budget in host memory, in GiB")
     p.add_argument("--mode",choices=(*MODES,"both","audit"),default="both")
     cfg=p.parse_args()
     cfg.out=cfg.out.resolve()
@@ -267,6 +270,8 @@ def main():
         p.error("--defer-eviction requires --device-cache")
     if cfg.startup_timeout <= 0:
         p.error("--startup-timeout must be positive")
+    if cfg.cpu_offload_gb < 0:
+        p.error("--cpu-offload-gb must be nonnegative")
     schedule=waves(source,cfg.steps,cfg.tail_steps)
     if cfg.dynamic:
         indexed=defaultdict(list)
@@ -277,6 +282,7 @@ def main():
     save(cfg.out/"frozen.json",dict(seed=SEED,source=digest(source),capacity=cfg.capacity,steps=cfg.steps,
         tail_steps=cfg.tail_steps,prime=cfg.prime,device_cache=cfg.device_cache,dynamic=cfg.dynamic,
         defer_eviction=cfg.defer_eviction,startup_timeout=cfg.startup_timeout,
+        cpu_offload_gb=cfg.cpu_offload_gb,
         waves=[[{k:v for k,v in r.items() if k!="input_ids"} for r in w] for w in schedule]))
     for mode in MODES if cfg.mode=="both" else (() if cfg.mode=="audit" else (cfg.mode,)):
         launch(cfg.out/mode,mode,cfg,schedule)
