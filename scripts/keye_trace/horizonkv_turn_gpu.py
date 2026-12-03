@@ -371,8 +371,14 @@ def verify_ranks(cases, use_pause):
         quotas=torch.empty_like(case.paused,dtype=torch.int32)
         case.quotas(use_pause,quotas)
         owners=case.owner.cpu().numpy()
-        expected=np.bincount(owners[np.isin(case.ids.cpu().numpy(),case.keep)],minlength=len(case.paused))
-        np.testing.assert_array_equal(quotas.cpu().numpy(),expected)
+        ids=case.ids.cpu().numpy()
+        last=case.last.cpu().numpy()
+        selected=[]
+        for owner, quota in enumerate(quotas.cpu().numpy()):
+            indices=np.flatnonzero(owners==owner)
+            order=np.lexsort((ids[indices],last[indices]))
+            selected.append(ids[indices[order[len(order)-quota:]]])
+        np.testing.assert_array_equal(np.sort(np.concatenate(selected)),case.keep)
         result += 1
     return result
 
