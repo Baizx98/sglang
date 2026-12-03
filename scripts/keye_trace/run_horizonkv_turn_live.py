@@ -255,7 +255,7 @@ def main():
                    help="Commit GPU cache eviction after sampling and request completion")
     p.add_argument("--startup-timeout", type=float, default=720,
                    help="Maximum seconds to wait for the model worker")
-    p.add_argument("--cpu-offload-gb", type=float, default=28,
+    p.add_argument("--cpu-offload-gb", type=int, default=28,
                    help="BF16 model weight budget in host memory, in GiB")
     p.add_argument("--mode",choices=(*MODES,"both","audit"),default="both")
     cfg=p.parse_args()
