@@ -114,20 +114,20 @@ def sizes_for(streams):
     return [max(call.prompt+len(call.frames) for call in group) for group in streams]
 
 
-def development(root, steps):
+def agent_sessions(root, split, max_turns=None):
     manifest = root/"cohort-v2/swe-requests.jsonl"
     sessions = {}
     for row in jsonl(manifest):
-        if row["split"] != "development":
+        if row["split"] != split:
             continue
         row.pop("input_ids")
         sessions.setdefault(row["session_id"], []).append(row)
     for rows in sessions.values():
         rows.sort(key=lambda row: row["turn"])
-    return {key: sessions[key][-steps:] for key in sorted(sessions)}
+    return {key: sessions[key][-max_turns:] if max_turns else sessions[key] for key in sorted(sessions)}
 
 
-def development_call(root, row, layer, steps):
+def read_agent_call(root, row, layer, steps):
     capture = root/"agent-capture"
     header = json.loads((capture/"turns"/(row["rid"]+".json")).read_text())
     frames = []
@@ -137,11 +137,11 @@ def development_call(root, row, layer, steps):
         with np.load(capture/"events"/item["file"], allow_pickle=False) as chunk:
             for step, n, d, p in zip(chunk["step"], chunk["context_len"], chunk["true_topk"],
                                      chunk["predicted_topm"], strict=True):
-                assert step == len(frames) and p[0] == n-1
+                assert step == len(frames) and p[0] == n-1 == row["prompt_tokens"]+step
                 frames.append((clean(d[d != n-1]), clean(p[1:PREFETCH+1])))
                 if len(frames) == steps:
                     return Call(row["prompt_tokens"], row["shared_prefix_tokens"], frames)
-    raise ValueError(f"Incomplete development trace for {row['rid']} at layer {layer}")
+    raise ValueError(f"Incomplete agent trace for {row['rid']} at layer {layer}")
 
 
 def samples(ticks, sizes, capacity, seed):
@@ -192,7 +192,7 @@ def main():
     p.add_argument("--layers", nargs="+", type=int, default=(1, 12, 24, 36, 47))
     cfg = p.parse_args()
     torch.set_num_threads(1)
-    dev = development(cfg.development, steps=10)
+    dev = agent_sessions(cfg.development, "development", max_turns=10)
     cases = [(root, cohort(root), index_capture(root), steps, capacity)
              for root, steps, capacity in ((cfg.swe, 10, 7819), (cfg.chat, 12, 11969))]
     assert not set(dev) & {group[0]["session"] for group in cases[0][1]}
@@ -200,7 +200,7 @@ def main():
     cfg.out.mkdir(parents=True, exist_ok=True)
     for layer in cfg.layers:
         development_streams = [
-            [development_call(cfg.development, row, layer, 16) for row in rows]
+            [read_agent_call(cfg.development, row, layer, 16) for row in rows]
             for rows in dev.values()
         ]
         ticks = fixed_schedule(development_streams, batch=4)
