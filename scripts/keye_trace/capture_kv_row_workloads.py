@@ -42,6 +42,27 @@ def agent_inputs(root):
     return inputs
 
 
+def agent_turn_inputs(root, turns=4):
+    """Select a chronological middle window from each held-out SWE session."""
+    by_session = defaultdict(list)
+    for row in jsonl(root / "cohort-v2" / "swe-requests.jsonl"):
+        if row["split"] == "heldout" and 3072 <= row["prompt_tokens"] <= 32768:
+            by_session[row["session_id"]].append(row)
+    inputs = []
+    for session, rows in sorted(by_session.items()):
+        ordered = sorted(rows, key=lambda r: r["turn"])
+        start = max(0, (len(ordered)-turns)//2)
+        window = ordered[start:start+turns]
+        if len(window) != turns or any(b["turn"] != a["turn"]+1 for a, b in zip(window, window[1:])):
+            raise ValueError(f"No consecutive middle window for {session}")
+        for row in window:
+            inputs.append(dict(dataset=row["dataset"], split="test", session=session,
+                               turn=row["turn"], source_rid=row["rid"], input_ids=row["input_ids"]))
+    if len(by_session) < 5:
+        raise ValueError("The four-concurrent schedule needs at least five distinct sessions")
+    return inputs
+
+
 def chat_inputs(root, sessions=4, turns=2, calibration_sessions=1):
     import pyarrow.parquet as pq
     from transformers import AutoTokenizer
@@ -81,9 +102,13 @@ def chat_inputs(root, sessions=4, turns=2, calibration_sessions=1):
     raise ValueError("Insufficient multi-turn chat dialogues")
 
 
-def freeze(out, agent, chat, history_only=False):
-    rows = (chat_inputs(chat, sessions=6, turns=4, calibration_sessions=2)
-            if history_only else agent_inputs(agent) + chat_inputs(chat))
+def freeze(out, agent, chat, history_only=False, agent_multi_only=False):
+    if agent_multi_only:
+        rows = agent_turn_inputs(agent)
+    elif history_only:
+        rows = chat_inputs(chat, sessions=6, turns=4, calibration_sessions=2)
+    else:
+        rows = agent_inputs(agent) + chat_inputs(chat)
     for i, r in enumerate(rows):
         r.update(rid=f"replay__kvrows__{i:03d}", input_sha256=hash_ids(r["input_ids"]),
                  prompt_tokens=len(r["input_ids"]))
@@ -197,19 +222,23 @@ def main():
                    help="Capture exact and predicted selections on each held-out session's latest frozen prompt")
     p.add_argument("--chat-history-only", action="store_true",
                    help="Capture four paired true/predicted turns per dialogue, with six distinct conversations")
+    p.add_argument("--agent-multi-only", action="store_true",
+                   help="Capture four consecutive paired true/predicted turns per held-out SWE session")
     p.add_argument("--out",type=Path,required=True)
     p.add_argument("--steps",type=int,default=16)
     p.add_argument("--port",type=int,default=31402)
     p.add_argument("--solo-a6000", action="store_true",
                    help="Collect inputs with CPU weight offload, without a second GPU")
     cfg=p.parse_args()
-    if cfg.paired_inputs and (cfg.agent or cfg.chat or cfg.chat_history_only):
+    if cfg.paired_inputs and (cfg.agent or cfg.chat or cfg.chat_history_only or cfg.agent_multi_only):
         p.error("--paired-inputs reuses the frozen inputs and cannot be combined with new input options")
     if cfg.chat_history_only and (cfg.agent or not cfg.chat):
         p.error("--chat-history-only requires --chat and excludes --agent")
-    if not (cfg.paired_inputs or cfg.chat_history_only or (cfg.agent and cfg.chat)):
-        p.error("provide --agent and --chat, --chat with --chat-history-only, or --paired-inputs")
-    lookahead = bool(cfg.paired_inputs or cfg.chat_history_only)
+    if cfg.agent_multi_only and (not cfg.agent or cfg.chat or cfg.chat_history_only):
+        p.error("--agent-multi-only requires --agent and excludes the chat input modes")
+    if not (cfg.paired_inputs or cfg.chat_history_only or cfg.agent_multi_only or (cfg.agent and cfg.chat)):
+        p.error("provide --agent and --chat, a multi-turn capture mode, or --paired-inputs")
+    lookahead = bool(cfg.paired_inputs or cfg.chat_history_only or cfg.agent_multi_only)
     if lookahead and not cfg.solo_a6000:
         p.error("paired same-state traces currently use --solo-a6000")
     out=cfg.out.resolve()
@@ -217,7 +246,8 @@ def main():
     if cfg.paired_inputs:
         rows = freeze_paired(out, cfg.paired_inputs.resolve())
     else:
-        rows = freeze(out, cfg.agent.resolve() if cfg.agent else None, cfg.chat.resolve(), cfg.chat_history_only)
+        rows = freeze(out, cfg.agent.resolve() if cfg.agent else None, cfg.chat.resolve() if cfg.chat else None,
+                      cfg.chat_history_only, cfg.agent_multi_only)
     capture(out, rows, cfg.steps, cfg.port, cfg.solo_a6000, lookahead)
 
 
