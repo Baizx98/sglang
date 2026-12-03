@@ -42,7 +42,8 @@ def waves(source, steps, tail_steps):
 
 
 def launch(root, mode, cfg, schedule):
-    selected=inventory(GPUS[:1],require_idle=True)
+    # Worker shutdown can return before the CUDA driver releases its context.
+    selected=inventory(GPUS[:1],require_idle=True,idle_grace_seconds=15)
     root.mkdir(exist_ok=True)
     env={k:v for k,v in os.environ.items() if not k.startswith(("KEYE_","SGLANG_"))}
     opts=dict(CUDA_VISIBLE_DEVICES=GPUS[0],KEYE_SM80_DSA="1",KEYE_SM80_EXACT_TOPK="1",
@@ -279,11 +280,23 @@ def main():
             for req in wave:
                 indexed[req["owner"]].append(req)
         schedule=[[req for _,turns in sorted(indexed.items()) for req in turns]]
-    save(cfg.out/"frozen.json",dict(seed=SEED,source=digest(source),capacity=cfg.capacity,steps=cfg.steps,
+    frozen = dict(seed=SEED,source=digest(source),capacity=cfg.capacity,steps=cfg.steps,
         tail_steps=cfg.tail_steps,prime=cfg.prime,device_cache=cfg.device_cache,dynamic=cfg.dynamic,
         defer_eviction=cfg.defer_eviction,startup_timeout=cfg.startup_timeout,
         cpu_offload_gb=cfg.cpu_offload_gb,
-        waves=[[{k:v for k,v in r.items() if k!="input_ids"} for r in w] for w in schedule]))
+        waves=[[{k:v for k,v in r.items() if k!="input_ids"} for r in w] for w in schedule])
+    frozen_path = cfg.out/"frozen.json"
+    if frozen_path.exists():
+        previous = json.loads(frozen_path.read_text())
+        # Startup timeout does not affect requests, runtime or GPU allocation.
+        comparable = {k for k in frozen if k != "startup_timeout"}
+        if cfg.mode == "audit":
+            comparable &= previous.keys()
+        mismatches = sorted(k for k in comparable if previous.get(k) != frozen[k])
+        if mismatches:
+            p.error(f"Existing experiment uses different settings: {', '.join(mismatches)}")
+    else:
+        save(frozen_path, frozen)
     for mode in MODES if cfg.mode=="both" else (() if cfg.mode=="audit" else (cfg.mode,)):
         launch(cfg.out/mode,mode,cfg,schedule)
     if all((cfg.out/m/f"response-{len(schedule)-1}.json").exists() for m in MODES):

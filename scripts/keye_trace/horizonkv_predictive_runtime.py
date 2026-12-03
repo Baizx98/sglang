@@ -19,7 +19,7 @@ from horizonkv_single_runtime import REPO, save, update
 notify=partial(_notify,title="HorizonKV 4.2")
 
 
-def inventory(gpu_ids, require_idle=False):
+def inventory(gpu_ids, require_idle=False, idle_grace_seconds=0):
     result=subprocess.check_output(['nvidia-smi','-i',','.join(gpu_ids),
         '--query-gpu=name,uuid,memory.total,memory.free,pci.bus_id,driver_version,gpu_recovery_action',
         '--format=csv,noheader,nounits'],text=True,timeout=15)
@@ -28,9 +28,16 @@ def inventory(gpu_ids, require_idle=False):
     if {r['uuid'] for r in rows}!=set(gpu_ids) or any(r['recovery_action']!='None' for r in rows):
         raise RuntimeError('Selected GPUs are missing or require recovery')
     if require_idle:
-        apps=subprocess.check_output(['nvidia-smi','-i',','.join(gpu_ids),
-            '--query-compute-apps=gpu_uuid,pid','--format=csv,noheader,nounits'],text=True,timeout=15)
-        if apps.strip():raise RuntimeError('A selected GPU has another compute process')
+        deadline = time.monotonic() + idle_grace_seconds
+        while True:
+            apps=subprocess.check_output(['nvidia-smi','-i',','.join(gpu_ids),
+                '--query-compute-apps=gpu_uuid,pid','--format=csv,noheader,nounits'],text=True,timeout=15)
+            if not apps.strip():
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError('A selected GPU has another compute process')
+            time.sleep(min(remaining, 0.5))
     return rows
 
 
