@@ -22,7 +22,8 @@ POLICIES = ("lru", "lfu4", "guard4", "guard16", "lease256", "ready256", "lease51
             "bitmap-expire", "priced-lru", "priced-guard", "priced-ready", "priced-uncovered",
             "priced-lru-start", "priced-guard-start", "priced-guard-start-high", "priced-guard-ready",
             "feedback-lru", "feedback-guard", "feedback-guard-flat",
-            "admit-lru", "admit-guard", "admit-lru-ring", "admit-guard-ring")
+            "admit-lru", "admit-guard", "admit-lru-ring", "admit-guard-ring",
+            "sleep-lru", "sleep-guard")
 EMPTY = np.empty(0, dtype=np.int32)
 ORACLE = None
 OFFLINE_HORIZONS = (1, 4, 16, 64)
@@ -327,6 +328,7 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None, max_active=None, h
     expiring=policy.startswith("turn-early-expire")
     adaptive=policy.startswith("feedback-")
     admit=policy.startswith("admit-")
+    sleep=policy.startswith("sleep-")
     ring=RecentPrefetch(issue*(max_active or len(sizes))) if policy.endswith("-ring") else None
     dense_admit=admit and ring is None
     price=policy.startswith("priced-") or adaptive
@@ -533,6 +535,17 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None, max_active=None, h
                     else:
                         protected=age==0
                         value=np.maximum(1.0/(1+age),.2*pref_value)
+                if sleep:
+                    # A stopped owner cannot reuse a row while it is absent
+                    # from the ready queue. Preserve its relative ranking.
+                    owners=owner[pool]
+                    unavailable=(dormant_since[owners]>=0) & ~np.isin(owners,list(event.ready))
+                    if guard:
+                        protected &= ~unavailable
+                        value *= np.where(unavailable,.25,1)
+                    else:
+                        protected[:]=False
+                        value=np.where(unavailable,.25,1)/(1+age)
                 # Lease priority remains below the active true-reuse protection.
                 order=np.lexsort((pool,real_last[pool],value,held,protected))
                 if price and (audit is not None or feedback is not None):
