@@ -23,7 +23,7 @@ POLICIES = ("lru", "lfu4", "guard4", "guard16", "lease256", "ready256", "lease51
             "priced-lru-start", "priced-guard-start", "priced-guard-start-high", "priced-guard-ready",
             "feedback-lru", "feedback-guard", "feedback-guard-flat",
             "admit-lru", "admit-guard", "admit-lru-ring", "admit-guard-ring",
-            "sleep-lru", "sleep-guard")
+            "sleep-lru", "sleep-guard", "sleep-lru-no-ready")
 EMPTY = np.empty(0, dtype=np.int32)
 ORACLE = None
 OFFLINE_HORIZONS = (1, 4, 16, 64)
@@ -273,7 +273,12 @@ def schedule(streams, batch, gap):
             if t+1==len(call.frames):
                 state[i]+=1
                 end.append((i, call.prompt))
-                delay = (4, 32)[(i + state[i]) % 2] if gap=="mixed" else gap
+                if gap=="mixed":
+                    delay=(4,32)[(i+state[i])%2]
+                elif gap=="staggered":
+                    delay=(1,4,8,16,32,64)[(2*i+state[i])%6]
+                else:
+                    delay=gap
                 wake[i]=now+delay+1
             else:
                 running[i]+=1
@@ -539,7 +544,9 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None, max_active=None, h
                     # A stopped owner cannot reuse a row while it is absent
                     # from the ready queue. Preserve its relative ranking.
                     owners=owner[pool]
-                    unavailable=(dormant_since[owners]>=0) & ~np.isin(owners,list(event.ready))
+                    unavailable=dormant_since[owners]>=0
+                    if policy!="sleep-lru-no-ready":
+                        unavailable &= ~np.isin(owners,list(event.ready))
                     if guard:
                         protected &= ~unavailable
                         value *= np.where(unavailable,.25,1)
@@ -598,14 +605,15 @@ def oracle_stream(ticks, sizes, issue, preserve):
 
 
 def work(task):
-    dataset, fold, group, sessions, layer, max_steps, dialogue, oracle_only, policies, gaps, horizons = task
+    (dataset, fold, group, sessions, layer, max_steps, dialogue,
+     oracle_only, policies, gaps, horizons, active_limit, capacities) = task
     paired_dialogue = (bool(json.loads((dialogue/"capture-complete.json").read_text()).get("capture_lookahead"))
                        if dialogue else False)
     streams=[[record(r,layer,max_steps,dialogue,paired_dialogue) for r in rows]
              for _,rows in sessions]
     sizes=[max(x.prompt+len(x.frames) for x in calls) for calls in streams]
     rows=[]
-    batch=min(len(sessions)-1,4)
+    batch=min(len(sessions)-1,active_limit)
     # The table reports a gap in other decode steps, not a claimed tool wall time.
     issue=0 if dialogue and not paired_dialogue else 512
     for gap in gaps:
@@ -620,12 +628,12 @@ def work(task):
         if oracle_only:
             for keep in (False, True):
                 packed=oracle_stream(ticks,sizes,issue,keep)
-                for cap in (2048,4096):
+                for cap in capacities:
                     hits=run(ORACLE,cap*batch,packed)
                     rows.append(dict(common,capacity_per_active_request=cap,
                                      persistent_prefix=keep,total_h2d_rows=int(len(hits)-hits.sum())))
             continue
-        for cap in (2048,4096):
+        for cap in capacities:
             for mode in policies:
                 stats, tail, charge=replay(ticks,sizes,cap*batch,issue,mode,max_active=batch)
                 rows.append(dict(common,capacity_per_active_request=cap,policy=mode,
@@ -651,7 +659,10 @@ def main():
     p.add_argument("--oracle-only",action="store_true")
     p.add_argument("--policies",nargs="+",choices=POLICIES,default=POLICIES)
     p.add_argument("--datasets",nargs="+",help="Replay only the named datasets")
-    p.add_argument("--gaps",nargs="+",choices=("4","32","mixed"),default=("4","32"))
+    p.add_argument("--gaps",nargs="+",choices=("1","4","8","16","32","64","mixed","staggered"),
+                   default=("4","32"))
+    p.add_argument("--active-limit",type=int,default=4)
+    p.add_argument("--capacities",nargs="+",type=int,default=(2048,4096))
     p.add_argument("--offline-horizons",nargs="+",type=int,choices=OFFLINE_HORIZONS,default=(),
                    help="Noncausal diagnostic: privilege true next use at most this many ticks away")
     cfg=p.parse_args()
@@ -660,7 +671,9 @@ def main():
     gaps=tuple(int(gap) if gap.isdecimal() else gap for gap in cfg.gaps)
     if cfg.oracle_only and cfg.offline_horizons:
         p.error("--oracle-only and --offline-horizons are separate diagnostics")
-    tasks=[task+(cfg.oracle_only,cfg.policies,gaps,cfg.offline_horizons)
+    if cfg.active_limit<1 or min(cfg.capacities)<1:
+        p.error("capacity and active request limit must be positive")
+    tasks=[task+(cfg.oracle_only,cfg.policies,gaps,cfg.offline_horizons,cfg.active_limit,cfg.capacities)
            for task in cohort(cfg.agent,cfg.dialogue,cfg.layers,cfg.steps)
            if not cfg.datasets or task[0] in cfg.datasets]
     if not tasks or (cfg.datasets and {task[0] for task in tasks} != set(cfg.datasets)):
@@ -682,7 +695,8 @@ def main():
     export(cfg.out/("turn-idle-oracle.csv" if cfg.oracle_only else "turn-idle-residency.csv"),rows)
     save(cfg.out/"manifest.json",dict(layers=cfg.layers,captured_step_cap=cfg.steps,
          seed=SEED,rows=len(rows),policies=cfg.policies,oracle_only=cfg.oracle_only,
-         gaps=cfg.gaps,offline_horizons=cfg.offline_horizons,
+         gaps=cfg.gaps,offline_horizons=cfg.offline_horizons,active_limit=cfg.active_limit,
+         capacities=cfg.capacities,
          agent=str(cfg.agent.resolve()),dialogue=str(cfg.dialogue.resolve()),code_sha=code_sha,
          groups={f"{d}-{f}-{g}":[n for n,_ in rows] for d,f,g,rows,*_ in tasks},
          dataset_digest={n:digest(cfg.agent/"cohort-v2"/f"{n}-requests.jsonl") for n in ("swe","bfcl")},
