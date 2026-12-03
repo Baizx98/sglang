@@ -23,7 +23,7 @@ POLICIES = ("lru", "lfu4", "guard4", "guard16", "lease256", "ready256", "lease51
             "priced-lru-start", "priced-guard-start", "priced-guard-start-high", "priced-guard-ready",
             "feedback-lru", "feedback-guard", "feedback-guard-flat",
             "admit-lru", "admit-guard", "admit-lru-ring", "admit-guard-ring",
-            "sleep-lru", "sleep-guard", "sleep-lru-no-ready")
+            "sleep-lru", "sleep-guard", "sleep-lru-no-ready", "sleep-lru-half", "sleep-lru-grace")
 EMPTY = np.empty(0, dtype=np.int32)
 ORACLE = None
 OFFLINE_HORIZONS = (1, 4, 16, 64)
@@ -554,12 +554,15 @@ def replay(ticks, sizes, capacity, issue, policy, audit=None, max_active=None, h
                     unavailable=dormant_since[owners]>=0
                     if policy!="sleep-lru-no-ready":
                         unavailable &= ~np.isin(owners,list(event.ready))
+                    if policy=="sleep-lru-grace":
+                        unavailable &= t-dormant_since[owners]>=4
                     if guard:
                         protected &= ~unavailable
                         value *= np.where(unavailable,.25,1)
                     else:
                         protected[:]=False
-                        value=np.where(unavailable,.25,1)/(1+age)
+                        weight=.5 if policy=="sleep-lru-half" else .25
+                        value=np.where(unavailable,weight,1)/(1+age)
                 # Lease priority remains below the active true-reuse protection.
                 order=np.lexsort((pool,real_last[pool],value,held,protected))
                 if price and (audit is not None or feedback is not None):
