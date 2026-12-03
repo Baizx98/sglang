@@ -17,7 +17,7 @@ import triton.language as tl
 from horizonkv_activation_cache import digest, export, save
 from horizonkv_idle_residency import occupied_window, replay, schedule
 from horizonkv_turn_gpu import (
-    CANDIDATE, DataPath, ELEMENTS, GPU, ISSUE, K, SEED, device, fixture_groups,
+    CANDIDATE, CLASSICS, DataPath, ELEMENTS, GPU, ISSUE, K, SEED, device, fixture_groups,
 )
 
 
@@ -215,16 +215,18 @@ def native_inputs(ticks, fixtures, current_slots):
     return inputs
 
 
+def metadata_budget(rows, capacity, transient, batch, last_tick):
+    groups=triton.next_power_of_2(5*(last_tick+1)+4)
+    ids=triton.next_power_of_2(triton.cdiv(rows,128))
+    # Common map, owner table, slot state, free lists, ranking workspace,
+    # mapped rows and validation masks all share the nominal HBM budget.
+    raw_bytes=(5*rows+20*(capacity+transient)+4*(groups+ids+4+3*batch*K)+batch*(K+ISSUE))
+    return groups,ids,triton.cdiv(raw_bytes,ELEMENTS*2)
+
+
 class Online:
     def __init__(self, words, owners, capacity, transient, batch, last_tick, current_ids):
-        # Include common map, reverse map, age, bins, free list, mapped rows and
-        # per-row owner in the same nominal HBM budget, for both policy arms.
-        self.group_bins=triton.next_power_of_2(5*(last_tick+1)+4)
-        self.id_bins=triton.next_power_of_2(triton.cdiv(len(words),128))
-        nominal=capacity+transient
-        raw_bytes=(5*len(words)+20*nominal+4*(self.group_bins+self.id_bins+4+3*batch*K)
-                   +batch*(K+ISSUE))
-        self.charged=triton.cdiv(raw_bytes,ELEMENTS*2)
+        self.group_bins,self.id_bins,self.charged=metadata_budget(len(words),capacity,transient,batch,last_tick)
         self.capacity=capacity-self.charged
         self.arena=self.capacity+transient
         if self.capacity<=0:
@@ -307,7 +309,11 @@ def validate(cache, inputs, ticks, fixtures, words, sleep):
         np.testing.assert_array_equal(np.sort(loaded_p),expected_pre,err_msg=f"Tick {data.tick} prefetch")
         np.testing.assert_array_equal(np.sort(loaded_d),expected_need,err_msg=f"Tick {data.tick} demand")
         found=cache.slots.cpu().numpy()
-        np.testing.assert_array_equal(np.sort(found[found>=0]),expected_keep,err_msg=f"Tick {data.tick} resident")
+        live=np.flatnonzero(found>=0)
+        np.testing.assert_array_equal(np.sort(found[live]),expected_keep,err_msg=f"Tick {data.tick} resident")
+        offsets_gpu=cache.map.cpu().numpy()
+        np.testing.assert_array_equal(offsets_gpu[found[live]],live,err_msg=f"Tick {data.tick} inverse map")
+        assert np.count_nonzero(offsets_gpu>=0)==len(live)
         assert int(cache.free_count.item())==cache.arena-len(expected_keep)
         subset=cache.selected[:len(data.demand)]
         selected=subset[subset>=0].long()
@@ -334,6 +340,7 @@ def benchmark(cache,inputs,repeats,inner):
     graphs={}
     for sleep in (False,True):
         run(sleep,[])
+        expected=np.sort(cache.slots.cpu().numpy())
         for probe in (False,True):
             g=torch.cuda.CUDAGraph()
             events=[torch.cuda.Event(enable_timing=True,external=True) for _ in range(len(inputs)+1)] if probe else []
@@ -341,6 +348,7 @@ def benchmark(cache,inputs,repeats,inner):
                 run(sleep,events)
             graphs[sleep,probe]=g,events
             g.replay()
+            np.testing.assert_array_equal(np.sort(cache.slots.cpu().numpy()),expected)
     torch.cuda.synchronize()
     rng=np.random.default_rng(SEED)
     settings=list(graphs)
@@ -378,6 +386,8 @@ def main():
     p.add_argument("--full",action="store_true")
     p.add_argument("--repeats",type=int,default=7)
     p.add_argument("--inner",type=int,default=3)
+    p.add_argument("--controls-only",action="store_true",
+                   help="Replay additional policy controls on CPU with the same online metadata charge")
     cfg=p.parse_args()
     if min(cfg.batch,cfg.capacity,cfg.repeats,cfg.inner)<1:
         p.error("batch, capacity and timing counts must be positive")
@@ -386,8 +396,9 @@ def main():
     hashes={n:digest(Path(__file__).with_name(n)) for n in names}
     capture=json.loads((cfg.capture/"capture-complete.json").read_text())
     assert capture["capture_lookahead"] and capture["reuse_prefix"]
-    assert os.environ.get("CUDA_VISIBLE_DEVICES")==GPU and torch.cuda.device_count()==1
-    assert torch.cuda.get_device_properties(0).name=="NVIDIA RTX A6000"
+    if not cfg.controls_only:
+        assert os.environ.get("CUDA_VISIBLE_DEVICES")==GPU and torch.cuda.device_count()==1
+        assert torch.cuda.get_device_properties(0).name=="NVIDIA RTX A6000"
     results,times=[],[]
     for layer in cfg.layers:
         dataset,fixtures,words,_=fixture_groups(cfg.capture,layer,capture["steps"],100)
@@ -402,25 +413,36 @@ def main():
         batch=min(len(fixtures)-1,cfg.batch)
         current=list(dict.fromkeys(int(x) for turns in fixtures for f in turns
                     for x in f.backing[f.call.prompt:]))
+        sizes=[max(len(f.backing) for f in turns) for turns in fixtures]
         for gap in cfg.gaps:
             ticks=list(schedule(streams,batch,int(gap) if gap.isdecimal() else gap))
             if not cfg.full:
                 ticks=list(occupied_window(ticks,streams))
-            cache=Online(words,owner,cfg.capacity*batch,batch*(K+ISSUE),batch,ticks[-1].step,current)
+            nominal=cfg.capacity*batch
+            transient=batch*(K+ISSUE)
+            _,_,charged=metadata_budget(len(words),nominal,transient,batch,ticks[-1].step)
+            row=dict(dataset=dataset,layer=layer,gap=gap,batch=batch,capacity_per_request=cfg.capacity,
+                     capacity_effective=nominal-charged,charged_rows=charged,ticks=len(ticks))
+            if cfg.controls_only:
+                for mode in (*CLASSICS,"ttl4","ttl16","ttl32",CANDIDATE):
+                    checks,_,_=replay(ticks,sizes,nominal-charged,ISSUE,mode)
+                    results.append(dict(row,policy=mode,**checks))
+                print(layer,gap,"controls complete",flush=True)
+                continue
+            cache=Online(words,owner,nominal,transient,batch,ticks[-1].step,current)
             curr_slots={x:cache.arena+i for i,x in enumerate(current)}
             inputs=native_inputs(ticks,fixtures,curr_slots)
-            row=dict(dataset=dataset,layer=layer,gap=gap,batch=batch,capacity_per_request=cfg.capacity,
-                     capacity_effective=cache.capacity,charged_rows=cache.charged,ticks=len(ticks))
             for sleep in (False,True):
                 checks=validate(cache,inputs,ticks,fixtures,words,sleep)
                 results.append(dict(row,policy=CANDIDATE if sleep else "lru",**checks))
             times.extend(dict(row,**time) for time in benchmark(cache,inputs,cfg.repeats,cfg.inner))
             print(layer,gap,"verified",flush=True)
     cfg.out.mkdir(parents=True,exist_ok=True)
-    export(cfg.out/"traffic-verification.csv",results)
-    export(cfg.out/"timing.csv",times)
+    export(cfg.out/("traffic-controls.csv" if cfg.controls_only else "traffic-verification.csv"),results)
+    if times:
+        export(cfg.out/"timing.csv",times)
     save(cfg.out/"manifest.json",dict(config=vars(cfg)|{"capture":str(cfg.capture),"out":str(cfg.out)},
-         source_sha256=hashes,commit=commit_id,gpu=GPU,seed=SEED,
+         source_sha256=hashes,commit=commit_id,gpu=None if cfg.controls_only else GPU,seed=SEED,
          selection_sha256=digest(cfg.capture/"selection.json"),
          contract="Live GPU metadata and copies + sparse Attention. Serial P512, no Indexer, real true "
                   "selection and Radix KV. Same nominal budget. Time includes cache lookup, eviction and mapping."))
