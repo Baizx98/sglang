@@ -81,34 +81,7 @@ def launch(root, mode, cfg, schedule):
                 time.sleep(2)
         else:
             raise TimeoutError("Keye server startup")
-        for wave,requests in enumerate(schedule):
-            if cfg.prime:
-                prepared=[]
-                for r in requests:
-                    n=(len(r["input_ids"])-1)//64*64
-                    prior=post(url+"/generate",dict(input_ids=r["input_ids"][:n],
-                        rid=f"prime__{r['rid']}",sampling_params=dict(temperature=0,max_new_tokens=1)))
-                    assert len(prior["output_ids"])==1
-                    prepared.append(dict(rid=r["rid"],prefill_tokens=n,
-                                         reused_tokens=prior["meta_info"]["cached_tokens"]))
-                save(root/f"prepared-{wave}.json",prepared)
-            response=post(url+"/generate",dict(input_ids=[r["input_ids"] for r in requests],
-                rid=[r["rid"] for r in requests],sampling_params=[
-                    dict(temperature=0,max_new_tokens=r["decode_steps"]+1,ignore_eos=True)
-                    for r in requests],stream=False,return_logprob=True))
-            assert len(response)==len(requests)
-            assert all(len(r["output_ids"])==req["decode_steps"]+1
-                       for r,req in zip(response,requests,strict=True))
-            save(root/f"response-{wave}.json",response)
-            print(mode,wave,"cached",[r["meta_info"].get("cached_tokens") for r in response],flush=True)
-        goal=48*sum(r["decode_steps"] for wave in schedule for r in wave)
-        for _ in range(100):
-            path=root/"probe/probe_rank_00.jsonl"
-            rows=list(jsonl(path)) if path.exists() else []
-            if sum(len(x["request_ids"]) for x in rows if x["kind"]=="physical_batch")==goal:
-                return
-            time.sleep(1)
-        raise RuntimeError("Incomplete layer probes")
+        run_waves(url,root,mode,cfg,schedule)
     finally:
         if server.poll() is None:
             os.killpg(server.pid,signal.SIGTERM)
@@ -117,6 +90,41 @@ def launch(root, mode, cfg, schedule):
             except subprocess.TimeoutExpired:
                 os.killpg(server.pid,signal.SIGKILL)
                 server.wait()
+
+
+def run_waves(url,root,mode,cfg,schedule):
+    for wave,requests in enumerate(schedule):
+        if cfg.prime:
+            prepared=[]
+            for r in requests:
+                n=(len(r["input_ids"])-1)//64*64
+                prior=post(url+"/generate",dict(input_ids=r["input_ids"][:n],
+                    rid=f"prime__{r['rid']}",sampling_params=dict(temperature=0,max_new_tokens=1)))
+                assert len(prior["output_ids"])==1
+                prepared.append(dict(rid=r["rid"],prefill_tokens=n,
+                                     reused_tokens=prior["meta_info"]["cached_tokens"]))
+            save(root/f"prepared-{wave}.json",prepared)
+        response=post(url+"/generate",dict(input_ids=[r["input_ids"] for r in requests],
+            rid=[r["rid"] for r in requests],sampling_params=[
+                dict(temperature=0,max_new_tokens=r["decode_steps"]+1,ignore_eos=True)
+                for r in requests],stream=False,return_logprob=True))
+        assert len(response)==len(requests)
+        assert all(len(r["output_ids"])==req["decode_steps"]+1
+                   for r,req in zip(response,requests,strict=True))
+        save(root/f"response-{wave}.json",response)
+        print(mode,wave,"cached",[r["meta_info"].get("cached_tokens") for r in response],flush=True)
+    goal=48*sum(r["decode_steps"] for wave in schedule for r in wave)
+    for _ in range(100):
+        path=root/"probe/probe_rank_00.jsonl"
+        rows=list(jsonl(path)) if path.exists() else []
+        if sum(len(x["request_ids"]) for x in rows if x["kind"]=="physical_batch")==goal:
+            return
+        time.sleep(1)
+    raise RuntimeError("Incomplete layer probes")
+
+
+def interrupted(_signal,_frame):
+    raise KeyboardInterrupt
 
 
 def data(path):
@@ -171,6 +179,8 @@ def audit(root, schedule):
 
 
 def main():
+    signal.signal(signal.SIGHUP,interrupted)
+    signal.signal(signal.SIGTERM,interrupted)
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--capture",required=True,type=Path)
     p.add_argument("--out",required=True,type=Path)
