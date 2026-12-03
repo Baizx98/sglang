@@ -77,6 +77,8 @@ def attention_output(layer, q, indices, slots, k_cache, v_cache, output, batch, 
                 "main_k": cpu(k_cache[physical]), "main_v": cpu(v_cache[physical]),
                 "index_k": cpu(index_cache[physical]),
             }
+            if os.getenv("KEYE_LAYER_REPLAY_PHYSICAL") == "1":
+                snapshot["physical_slots"] = cpu(physical)
             torch.save(snapshot, root / f"{prefix}_history.pt")
 
 

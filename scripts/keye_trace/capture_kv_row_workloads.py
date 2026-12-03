@@ -142,7 +142,7 @@ def freeze_paired(out, source):
     return rows
 
 
-def capture(out, rows, steps, port, solo, capture_lookahead=False):
+def capture(out, rows, steps, port, solo, capture_lookahead=False, reuse_prefix=False):
     gpus = GPUS[:1] if solo else GPUS
     devices = inventory(gpus, require_idle=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("KEYE_", "SGLANG_"))}
@@ -157,6 +157,8 @@ def capture(out, rows, steps, port, solo, capture_lookahead=False):
                     KEYE_LOOKAHEAD_RID_PREFIX="replay__kvrows__",
                     KEYE_LOOKAHEAD_DECODE_STEPS=str(steps),
                     KEYE_LOOKAHEAD_MAX_K="3072")
+    if reuse_prefix:
+        opts["KEYE_LAYER_REPLAY_PHYSICAL"] = "1"
     env.update(opts)
     command = [sys.executable, "-m", "sglang.launch_server", "--model-path",
                "/Tan/model/Keye-VL-2.0-30B-A3B", "--attention-backend", "keye_sa",
@@ -164,9 +166,11 @@ def capture(out, rows, steps, port, solo, capture_lookahead=False):
                "--pp-size", str(len(gpus)), "--tp-size", "1", "--max-running-requests", "1",
                "--context-length", "33792", "--max-total-tokens", "35072",
                "--chunked-prefill-size", "4096", "--mem-fraction-static", ".90",
-               "--disable-cuda-graph", "--disable-custom-all-reduce", "--disable-radix-cache",
+               "--disable-cuda-graph", "--disable-custom-all-reduce",
                "--disable-overlap-schedule", "--dtype", "bfloat16",
                "--random-seed", str(SEED), "--skip-server-warmup"]
+    if not reuse_prefix:
+        command += ["--disable-radix-cache"]
     if solo:
         command += ["--cpu-offload-gb", "28"]
     save(out / "launch.json", dict(devices=devices, cmd=command, env=opts, input_sha256=digest(out/"requests.jsonl"),
@@ -186,11 +190,21 @@ def capture(out, rows, steps, port, solo, capture_lookahead=False):
                 time.sleep(2)
         else:
             raise TimeoutError("Keye model startup")
+        previous_session = None
+        prefix_counts = {}
         for i, r in enumerate(rows):
-            post(url + "/flush_cache?timeout=30", {})
+            session = r["dataset"], r["session"]
+            if not reuse_prefix or session != previous_session:
+                post(url + "/flush_cache?timeout=30", {})
+            previous_session = session
             ans = post(url + "/generate", dict(input_ids=r["input_ids"], rid=r["rid"],
                        sampling_params=dict(temperature=0, max_new_tokens=steps+1, ignore_eos=True)))
             assert len(ans["output_ids"]) == steps + 1
+            if reuse_prefix:
+                cached = ans["meta_info"]["cached_tokens"]
+                assert 0 <= cached <= r["prompt_tokens"]
+                prefix_counts[r["rid"]] = cached
+                save(out / "prefix-counts.json", prefix_counts)
             for layer in LAYERS:
                 rank = int(not solo and layer >= 24)
                 prefix = out / "fixtures" / f"{r['rid']}_layer{layer:02d}_rank{rank:02d}_"
@@ -211,7 +225,7 @@ def capture(out, rows, steps, port, solo, capture_lookahead=False):
                 os.killpg(proc.pid,signal.SIGKILL)
                 proc.wait()
     save(out / "capture-complete.json", dict(requests=len(rows), steps=steps, layers=LAYERS,
-        capture_lookahead=capture_lookahead))
+        capture_lookahead=capture_lookahead, reuse_prefix=reuse_prefix))
 
 
 def main():
@@ -224,6 +238,8 @@ def main():
                    help="Capture four paired true/predicted turns per dialogue, with six distinct conversations")
     p.add_argument("--agent-multi-only", action="store_true",
                    help="Capture four consecutive paired true/predicted turns per held-out SWE session")
+    p.add_argument("--reuse-prefix", action="store_true",
+                   help="Keep the model's actual Radix prefix between consecutive turns of one session")
     p.add_argument("--out",type=Path,required=True)
     p.add_argument("--steps",type=int,default=16)
     p.add_argument("--port",type=int,default=31402)
@@ -236,6 +252,8 @@ def main():
         p.error("--chat-history-only requires --chat and excludes --agent")
     if cfg.agent_multi_only and (not cfg.agent or cfg.chat or cfg.chat_history_only):
         p.error("--agent-multi-only requires --agent and excludes the chat input modes")
+    if cfg.reuse_prefix and not (cfg.agent_multi_only or cfg.chat_history_only):
+        p.error("--reuse-prefix requires a chronological multi-turn capture mode")
     if not (cfg.paired_inputs or cfg.chat_history_only or cfg.agent_multi_only or (cfg.agent and cfg.chat)):
         p.error("provide --agent and --chat, a multi-turn capture mode, or --paired-inputs")
     lookahead = bool(cfg.paired_inputs or cfg.chat_history_only or cfg.agent_multi_only)
@@ -248,7 +266,7 @@ def main():
     else:
         rows = freeze(out, cfg.agent.resolve() if cfg.agent else None, cfg.chat.resolve() if cfg.chat else None,
                       cfg.chat_history_only, cfg.agent_multi_only)
-    capture(out, rows, cfg.steps, cfg.port, cfg.solo_a6000, lookahead)
+    capture(out, rows, cfg.steps, cfg.port, cfg.solo_a6000, lookahead, cfg.reuse_prefix)
 
 
 if __name__=="__main__":
