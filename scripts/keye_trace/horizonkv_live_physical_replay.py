@@ -17,6 +17,11 @@ from horizonkv_belady import compile_belady, pack, run
 
 EMPTY = np.empty(0, dtype=np.int32)
 POLICIES = ("lru", "lfu4", "guard4", "pause", "pause-native")
+CONFIRMATION_BONUSES = {
+    f"{base}-confirm-{bonus}": bonus
+    for base in ("lru", "pause")
+    for bonus in (1, 4, 16)
+}
 
 
 def owner_bit(rid):
@@ -119,6 +124,8 @@ def replay(tape, capacity, pool_rows, policy, prefetch, cut, verify):
     claims = np.zeros(pool_rows, dtype=np.int32)
     rank = np.zeros(pool_rows, dtype=np.int16)
     heat = np.zeros(pool_rows, dtype=np.float32)
+    bonus = CONFIRMATION_BONUSES.get(policy, 0)
+    confirmed = np.zeros_like(resident) if bonus else None
     totals, occupied = Counter(), Counter()
 
     for tick, frame in enumerate(tape):
@@ -147,6 +154,12 @@ def replay(tape, capacity, pool_rows, policy, prefetch, cut, verify):
         if policy in ("lfu4", "guard4"):
             heat[demand] = 1+heat[demand]*np.exp2((prev-tick)/4)
         last[demand] = tick
+        if confirmed is not None:
+            # Age comes from real consumers. Issuing a row without consuming
+            # it neither admits the row nor refreshes this protection.
+            confirmed[dead] = False
+            confirmed[demand] = False
+            confirmed[np.intersect1d(demand, wanted, assume_unique=True)] = True
         if policy.startswith("pause"):
             rank[demand] = -2048
             for data, owner in zip(frame.demands, frame.owners, strict=True):
@@ -159,9 +172,10 @@ def replay(tape, capacity, pool_rows, policy, prefetch, cut, verify):
         if excess > 0:
             recent = last[eligible]
             age = tick-recent
+            adjustment = bonus * confirmed[eligible] if confirmed is not None else 0
             if policy.startswith("pause"):
                 active = frame.active & ~frame.finished
-                age = np.where(claims[eligible] & active, age, 4*age+3)
+                age = np.where(claims[eligible] & active, age, 4*age+3) - adjustment
                 if policy == "pause-native":
                     rank_key = np.where(recent == tick, rank[eligible], 0)
                     order = np.lexsort((eligible, rank_key, recent, -age))
@@ -174,6 +188,8 @@ def replay(tape, capacity, pool_rows, policy, prefetch, cut, verify):
                     order = np.lexsort((eligible, recent, score, protect))
                 else:
                     order = np.lexsort((eligible, recent, score))
+            elif bonus:
+                order = np.lexsort((eligible, recent, adjustment - age))
             else:
                 order = np.lexsort((eligible, recent))
             victims = eligible[order[:excess]]
@@ -208,7 +224,11 @@ def main():
     p.add_argument("--frozen", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--capacities", nargs="*", type=int, default=())
+    p.add_argument("--policies", nargs="+", choices=(*POLICIES, *CONFIRMATION_BONUSES), default=POLICIES)
+    p.add_argument("--prefetch-options", nargs="+", type=int, choices=(0, 512), default=(0, 512))
     cfg = p.parse_args()
+    if set(cfg.policies) & CONFIRMATION_BONUSES.keys() and 0 in cfg.prefetch_options:
+        p.error("confirmation protection requires --prefetch-options 512")
     frozen = json.loads(cfg.frozen.read_text())
     assert frozen["defer_eviction"] and frozen["capture_physical"]
     allocation, tapes, occupied, counts = read_tape(cfg.probe, frozen)
@@ -224,7 +244,7 @@ def main():
     results = []
     audit_frames = 0
     for layer, tape in enumerate(tapes):
-        for prefetch in (0, 512):
+        for prefetch in cfg.prefetch_options:
             truth = [unique_rows(f.demands) for f in tape]
             issued = [f.prefetch if prefetch else EMPTY for f in tape]
             case = [np.union1d(d, p) for d, p in zip(truth, issued, strict=True)]
@@ -247,7 +267,7 @@ def main():
                     hits = run(belady, budget_rows, packed)
                     bounds[window] = oracle_stats(hits, demand_mask[:hits.size],
                                                   prefetch_mask[:hits.size])
-                for policy in POLICIES:
+                for policy in cfg.policies:
                     # Charge the score buffer for the rank-aware arm.
                     rank_rows = (4*(budget_rows+4*2048)+row_bytes-1)//row_bytes if policy=="pause-native" else 0
                     verify = policy=="lru" and prefetch==512 and budget_rows==budget
@@ -266,13 +286,15 @@ def main():
                             **lower, evictions=stats["evictions"],
                             **{k:v for k,v in stats.items() if k!="evictions"}))
         print(f"Replayed physical layer {layer}", flush=True)
-    assert audit_frames == counts["physical_batch"]
+    if "lru" in cfg.policies and 512 in cfg.prefetch_options:
+        assert audit_frames == counts["physical_batch"]
     export(cfg.out/"physical-replay.csv",results)
     save(cfg.out/"manifest.json",dict(probe_digest=digest(cfg.probe),frozen_digest=digest(cfg.frozen),
         script_digest=digest(Path(__file__)), source_commit=subprocess.check_output(
             ["git","rev-parse","HEAD"],text=True).strip(), capacities=capacities,
         verified_live_lru_frames=audit_frames, events=counts, occupied_steps=occupied,
         model_steps=counts["turn_commit"], logical_pool_rows=pool_rows,
+        policies=cfg.policies, prefetch_options=cfg.prefetch_options,
         row_bytes=row_bytes, device="CPU", rows=len(results)))
 
 
