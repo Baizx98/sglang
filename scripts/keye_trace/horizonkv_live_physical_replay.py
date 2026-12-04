@@ -3,6 +3,7 @@
 import argparse
 import base64
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -53,9 +54,10 @@ class Frame:
     active: int
     finished: int
     expected: tuple
+    pause_expected: tuple | None
 
 
-def read_tape(probe, frozen):
+def read_tape(probe, frozen, pause_rows=None):
     reqs = frozen["waves"][0]
     last = {x["owner"]: x["rid"] for x in reqs}
     tapes, occupied, totals = [], None, Counter()
@@ -89,8 +91,16 @@ def read_tape(probe, frozen):
                     prepared = np.unique(np.concatenate(writes[layer])) if writes[layer] else EMPTY
                     issued = candidates[layer] if candidates[layer] is not None else EMPTY
                     assert (len(issued) > 0) == (layer > 0)
+                    pause_expected = None
+                    if pause_rows is not None:
+                        paired = pause_rows[layer, key(frame)]
+                        for field in ("topk_by_request", "prefetch_candidates",
+                                      "physical_selected", "active_or_ready_mask"):
+                            assert paired[field] == frame[field], (layer, key(frame), field)
+                        pause_expected = paired["prefetch_copies"], paired["miss_copies"]
                     tape.append(Frame(prepared, issued, demand, owners, frame["active_or_ready_mask"],
-                                      completed, (frame["prefetch_copies"], frame["miss_copies"])))
+                                      completed, (frame["prefetch_copies"], frame["miss_copies"]),
+                                      pause_expected))
                     writes[layer].clear()
                     candidates[layer] = selected[layer] = None
                 continue
@@ -140,8 +150,9 @@ def replay(tape, capacity, pool_rows, policy, prefetch, cut, verify):
         remaining = np.setdiff1d(absent, assisted, assume_unique=True)
         moved = np.concatenate((prefetched, remaining))
         if verify:
-            assert (len(prefetched), len(remaining)) == frame.expected, (
-                tick, len(prefetched), len(remaining), frame.expected
+            expected = frame.expected if policy == "lru" else frame.pause_expected
+            assert (len(prefetched), len(remaining)) == expected, (
+                policy, tick, len(prefetched), len(remaining), expected
             )
         counters = Counter(selected_rows=len(demand), hbm_hits=len(demand)-len(absent),
                            prefetch_consumed=len(assisted), prefetch_rows=len(prefetched),
@@ -194,6 +205,7 @@ def replay(tape, capacity, pool_rows, policy, prefetch, cut, verify):
                 order = np.lexsort((eligible, recent))
             victims = eligible[order[:excess]]
             resident[victims] = False
+            claims[victims] = 0
             evicted[victims] = True
             counters["evictions"] = excess
         totals.update(counters)
@@ -223,15 +235,24 @@ def main():
     p.add_argument("--probe", type=Path, required=True)
     p.add_argument("--frozen", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--pause-reference", type=Path)
+    p.add_argument("--jobs", type=int, default=1)
     p.add_argument("--capacities", nargs="*", type=int, default=())
     p.add_argument("--policies", nargs="+", choices=(*POLICIES, *CONFIRMATION_BONUSES), default=POLICIES)
     p.add_argument("--prefetch-options", nargs="+", type=int, choices=(0, 512), default=(0, 512))
     cfg = p.parse_args()
+    if cfg.jobs < 1:
+        p.error("--jobs must be positive")
     if set(cfg.policies) & CONFIRMATION_BONUSES.keys() and 0 in cfg.prefetch_options:
         p.error("confirmation protection requires --prefetch-options 512")
     frozen = json.loads(cfg.frozen.read_text())
     assert frozen["defer_eviction"] and frozen["capture_physical"]
-    allocation, tapes, occupied, counts = read_tape(cfg.probe, frozen)
+    pause_rows = None
+    if cfg.pause_reference:
+        with cfg.pause_reference.open() as source:
+            pairs = (json.loads(line) for line in source if '"kind":"physical_batch"' in line)
+            pause_rows = {(row["layer_id"], key(row)): row for row in pairs}
+    allocation, tapes, occupied, counts = read_tape(cfg.probe, frozen, pause_rows)
     layers = len(tapes)
     assert layers == allocation["layer_count"]
     row_bytes = 2048
@@ -241,9 +262,11 @@ def main():
     assert capacities[0] > 0 and capacities[-1] <= pool_rows
     cfg.out.mkdir(parents=True, exist_ok=True)
     belady = compile_belady(cfg.out)
-    results = []
-    audit_frames = 0
-    for layer, tape in enumerate(tapes):
+
+    def replay_layer(item):
+        layer, tape = item
+        results = []
+        audit_frames = Counter()
         for prefetch in cfg.prefetch_options:
             truth = [unique_rows(f.demands) for f in tape]
             issued = [f.prefetch if prefetch else EMPTY for f in tape]
@@ -270,11 +293,13 @@ def main():
                 for policy in cfg.policies:
                     # Charge the score buffer for the rank-aware arm.
                     rank_rows = (4*(budget_rows+4*2048)+row_bytes-1)//row_bytes if policy=="pause-native" else 0
-                    verify = policy=="lru" and prefetch==512 and budget_rows==budget
+                    verify = prefetch == 512 and budget_rows == budget and (
+                        policy == "lru" or (policy == "pause" and pause_rows is not None)
+                    )
                     all_stats, pre_tail = replay(tape, budget_rows-rank_rows, pool_rows,
                                                  policy,prefetch,occupied,verify)
                     if verify:
-                        audit_frames += len(tape)
+                        audit_frames[policy] += len(tape)
                     for window, stats, steps in (
                         ("full", all_stats, len(tape)),
                         ("occupied", pre_tail, occupied),
@@ -286,13 +311,25 @@ def main():
                             **lower, evictions=stats["evictions"],
                             **{k:v for k,v in stats.items() if k!="evictions"}))
         print(f"Replayed physical layer {layer}", flush=True)
+        return results, audit_frames
+
+    results = []
+    audit_frames = Counter()
+    with ThreadPoolExecutor(max_workers=cfg.jobs) as executor:
+        for rows, audits in executor.map(replay_layer, enumerate(tapes)):
+            results.extend(rows)
+            audit_frames.update(audits)
     if "lru" in cfg.policies and 512 in cfg.prefetch_options:
-        assert audit_frames == counts["physical_batch"]
+        assert audit_frames["lru"] == counts["physical_batch"]
+    if pause_rows is not None:
+        assert audit_frames["pause"] == len(pause_rows) == counts["physical_batch"]
     export(cfg.out/"physical-replay.csv",results)
     save(cfg.out/"manifest.json",dict(probe_digest=digest(cfg.probe),frozen_digest=digest(cfg.frozen),
         script_digest=digest(Path(__file__)), source_commit=subprocess.check_output(
             ["git","rev-parse","HEAD"],text=True).strip(), capacities=capacities,
-        verified_live_lru_frames=audit_frames, events=counts, occupied_steps=occupied,
+        verified_live_lru_frames=audit_frames["lru"], verified_live_pause_frames=audit_frames["pause"],
+        pause_reference_digest=digest(cfg.pause_reference) if cfg.pause_reference else None,
+        events=counts, occupied_steps=occupied,
         model_steps=counts["turn_commit"], logical_pool_rows=pool_rows,
         policies=cfg.policies, prefetch_options=cfg.prefetch_options,
         row_bytes=row_bytes, device="CPU", rows=len(results)))
