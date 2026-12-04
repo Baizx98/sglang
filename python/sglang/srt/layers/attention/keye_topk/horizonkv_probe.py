@@ -9,12 +9,14 @@ cumulative kernel times, and nested spans must not be summed twice.
 from __future__ import annotations
 
 import atexit
+import base64
 import hashlib
 import json
 import os
 import queue
 import threading
 import time
+import zlib
 from collections import OrderedDict, deque
 from contextlib import contextmanager
 from functools import wraps
@@ -38,6 +40,12 @@ _queue = None
 _steps = {}
 
 
+def encode_rows(rows):
+    array = rows.contiguous().numpy().astype("<i4", copy=False)
+    encoded = base64.b64encode(zlib.compress(array.tobytes(), level=1)).decode("ascii")
+    return {"shape": list(array.shape), "zlib_i32": encoded}
+
+
 def _write_loop(path, items, device):
     torch.cuda.set_device(device)
     with path.open("a", buffering=1) as output:
@@ -46,6 +54,8 @@ def _write_loop(path, items, device):
             if item is None:
                 return
             record, events = item
+            if arrays := record.pop("_row_arrays", None):
+                record["row_arrays"] = {key: encode_rows(rows) for key, rows in arrays.items()}
             if events is not None:
                 start, end, anchor = events
                 # Waiting happens in the writer, never in an instrumented span.
@@ -267,6 +277,7 @@ class HostLayer:
         self.v = torch.zeros_like(self.k, pin_memory=True)
         self.device = device
         self.capacity = capacity
+        self.trace_physical = os.getenv("KEYE_HORIZON_PHYSICAL_TRACE") == "1"
         self.resident = OrderedDict()  # physical pool slot -> hot-buffer slot
         self.pending = None
         mode = os.getenv("KEYE_HORIZON_TURN_POLICY")
@@ -309,6 +320,7 @@ class HostLayer:
             hot = self.resident.pop(token, None)
             if hot is not None:
                 self.free.append(hot)
+        return slots
 
     def stage_gpu(self, slots, batch, layer_id, logical_indices):
         tag = getattr(batch, "_horizon_turn_owner_device", None)
@@ -328,7 +340,10 @@ class HostLayer:
         ) if os.getenv("KEYE_HORIZON_PROBE_DIR") else None
         k,v,selected,counts = self.gpu.stage(slots.contiguous(),*tag,metadata is not None)
         if metadata is not None:
-            physical = [s for s in slots.flatten().tolist() if s>=0]
+            physical_slots = slots.cpu()
+            logical_slots = logical_indices.cpu()
+            physical = [s for s in physical_slots.flatten().tolist() if s>=0]
+            trace = dict(_row_arrays={"slots": physical_slots, "positions": logical_slots}) if self.trace_physical else {}
             emit(dict(kind="physical_batch",layer_id=layer_id,**metadata,
                       active_or_ready_mask=tag[1],
                       logical_selected=len(physical),physical_selected=len(set(physical)),
@@ -336,7 +351,7 @@ class HostLayer:
                       prefetch_candidates=self.gpu_prefetch_fingerprint,staged_rows=slots.numel(),
                       main_row_bytes=self.k[0].numel()*self.k.element_size()*2,
                       topk_by_request={rid:hashlib.sha256(ids.contiguous().numpy().tobytes()).hexdigest()
-                         for rid,ids in zip(metadata["request_ids"],logical_indices.cpu(),strict=True)}))
+                         for rid,ids in zip(metadata["request_ids"],logical_slots,strict=True)},**trace))
         self.gpu_prefetch_fingerprint = None
         return k,v,selected
 
@@ -564,6 +579,9 @@ class HostStore:
             raise ValueError("LRU cache token budget must be positive")
         ab = bool(os.getenv("KEYE_EVICTION_AB_DIR"))
         deferred = os.getenv("KEYE_HORIZON_TURN_DEFER_COMMIT") == "1"
+        self.trace_physical = os.getenv("KEYE_HORIZON_PHYSICAL_TRACE") == "1"
+        if self.trace_physical and (not deferred or not os.getenv("KEYE_HORIZON_PROBE_DIR")):
+            raise ValueError("Physical replay capture requires the deferred and probed GPU cache")
         if deferred and os.getenv("KEYE_HORIZON_TURN_GPU") != "1":
             raise ValueError("Deferred turn eviction requires the GPU turn cache")
         max_requests = int(os.getenv("KEYE_EVICTION_AB_MAX_REQUESTS", "1")) if ab else 1
@@ -622,7 +640,9 @@ class HostStore:
 
     def write(self, layer, loc, k, v):
         target = self.layers[layer-self.start_layer]
-        target.write(loc.long() if target.gpu is not None else loc.long().cpu(),k,v)
+        slots = target.write(loc.long() if target.gpu is not None else loc.long().cpu(),k,v)
+        if self.trace_physical:
+            emit(dict(kind="physical_write", layer_id=layer, _row_arrays={"slots": slots}))
 
     def begin_decode_probe(self):
         if not os.getenv("KEYE_HORIZON_PROBE_DIR"):

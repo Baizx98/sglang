@@ -107,6 +107,12 @@ def issue(source_layer, hidden_states, positions, batch):
         host = store.layers[target - store.start_layer]
         if host.gpu is not None:
             host.gpu.issue(physical.contiguous())
+            if host.trace_physical:
+                from .horizonkv_probe import emit
+
+                logical = logical.cpu()
+                emit(dict(kind="physical_prefetch", layer_id=target,
+                          _row_arrays={"slots": physical.cpu(), "positions": logical}))
             host.gpu_prefetch_fingerprint = fingerprints(logical,batch.rids)
             continue
         if host.pending is not None:

@@ -59,6 +59,8 @@ def launch(root, mode, cfg, schedule):
                     KEYE_HORIZON_TURN_TICKS=str(sum(r["decode_steps"] for w in schedule for r in w)+1))
     if cfg.defer_eviction:
         opts["KEYE_HORIZON_TURN_DEFER_COMMIT"] = "1"
+    if cfg.capture_physical:
+        opts["KEYE_HORIZON_PHYSICAL_TRACE"] = "1"
     if cfg.dynamic:
         turns=defaultdict(list)
         for req in schedule[0]:
@@ -255,6 +257,8 @@ def main():
                    help="Run all turns through the deterministic Decode-clock admission gate")
     p.add_argument("--defer-eviction", action="store_true",
                    help="Commit GPU cache eviction after sampling and request completion")
+    p.add_argument("--capture-physical", action="store_true",
+                   help="Record actual KV row identities and writes for offline replay")
     p.add_argument("--startup-timeout", type=float, default=720,
                    help="Maximum seconds to wait for the model worker")
     p.add_argument("--cpu-offload-gb", type=int, default=28,
@@ -272,6 +276,8 @@ def main():
         p.error("--dynamic requires --device-cache and --prime")
     if cfg.defer_eviction and not cfg.device_cache:
         p.error("--defer-eviction requires --device-cache")
+    if cfg.capture_physical and not cfg.defer_eviction:
+        p.error("--capture-physical requires --defer-eviction")
     if cfg.startup_timeout <= 0:
         p.error("--startup-timeout must be positive")
     if cfg.cpu_offload_gb < 0:
@@ -289,6 +295,7 @@ def main():
         tail_steps=cfg.tail_steps,prime=cfg.prime,device_cache=cfg.device_cache,dynamic=cfg.dynamic,
         defer_eviction=cfg.defer_eviction,startup_timeout=cfg.startup_timeout,
         cpu_offload_gb=cfg.cpu_offload_gb,mem_fraction_static=cfg.mem_fraction_static,
+        capture_physical=cfg.capture_physical,
         waves=[[{k:v for k,v in r.items() if k!="input_ids"} for r in w] for w in schedule])
     frozen_path = cfg.out/"frozen.json"
     if frozen_path.exists():
@@ -296,6 +303,7 @@ def main():
         previous.setdefault("cpu_offload_gb", 28)
         previous.setdefault("mem_fraction_static", 0.90)
         previous.setdefault("defer_eviction", False)
+        previous.setdefault("capture_physical", False)
         # Startup timeout does not affect requests, runtime or GPU allocation.
         comparable = {k for k in frozen if k != "startup_timeout"}
         if cfg.mode == "audit":
