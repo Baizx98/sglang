@@ -51,6 +51,7 @@ def main():
     hist = defaultdict(lambda: deque(maxlen=max(LAGS)))
     previous_turn = {}
     per_turn = {}
+    round_prefix = defaultdict(Counter)
     lower_layer = {}
     decoded = Counter()
     last_layer = -1
@@ -106,10 +107,20 @@ def main():
                 history = hist[layer, rid]
                 for lag in LAGS:
                     if len(history) >= lag:
+                        old_true, old_confirmed, old_nonissued = history[-lag]
                         overlap[layer, f"topk-step-lag-{lag}"].update(
-                            numerator=len(np.intersect1d(true, history[-lag], assume_unique=True)),
+                            numerator=len(np.intersect1d(true, old_true, assume_unique=True)),
                             denominator=len(true))
-                history.append(true)
+                        if old_confirmed is not None:
+                            for name, sample in (("issued", old_confirmed), ("nonissued", old_nonissued)):
+                                overlap[layer, f"consumed-{name}-reused-lag-{lag}"].update(
+                                    numerator=len(np.intersect1d(true, sample, assume_unique=True)),
+                                    denominator=len(sample))
+                confirmed = nonissued = None
+                if predicted is not None:
+                    confirmed = np.intersect1d(true, predicted, assume_unique=True)
+                    nonissued = np.setdiff1d(true, predicted, assume_unique=True)
+                history.append((true, confirmed, nonissued))
                 owner = int(rid.split("__")[1])
                 owner_key = layer, owner
                 if step == 0:
@@ -117,9 +128,14 @@ def main():
                     if prior is not None:
                         n = prefix_length(rows[prior]["input_ids"], row["input_ids"])
                         shared = true[true < n]
-                        reused = shared[per_turn.pop((layer, prior))[shared]]
+                        old_mask = per_turn.pop((layer, prior))
+                        reused = shared[old_mask[shared]]
                         overlap[layer, "first-step-prefix-from-prior-turn"].update(
                             numerator=len(reused), denominator=len(shared))
+                        round_prefix[layer, row["turn"]].update(
+                            prefix_positions=n, prior_selected=int(old_mask[:n].sum()),
+                            current_selected=len(true), current_in_prefix=len(shared),
+                            current_reused=len(reused))
                         eligible_by_kind = np.bincount(tags[shared], minlength=len(codes))
                         reused_by_kind = np.bincount(tags[reused], minlength=len(codes))
                         for j in np.flatnonzero(eligible_by_kind):
@@ -147,9 +163,13 @@ def main():
         dict(layer=layer, turn=turn, role=role, segment_age=age, **value)
         for (layer, turn, role, age), value in sorted(turn_overlap.items())
     ])
+    export(cfg.out/"turn-prefix.csv", [
+        dict(layer=layer, turn=turn, **value)
+        for (layer, turn), value in sorted(round_prefix.items())
+    ])
     save(cfg.out/"manifest.json", dict(layer_frames=frames, matched_inputs=len(rows),
         probe_digest=digest(cfg.probe), frozen_digest=digest(cfg.frozen),
-        source_segments_digest=digest(cfg.segments),
+        source_segments_digest=digest(cfg.segments), script_digest=digest(Path(__file__)),
         source_commit=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip(),
         overlap_contract="Logical token positions only; turn matches are restricted to the exact common token prefix."))
 
