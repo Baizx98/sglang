@@ -1,0 +1,252 @@
+"""Replay the actual live Keye HBM tape, including physical row reuse."""
+
+import argparse
+import base64
+from collections import Counter
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import subprocess
+import zlib
+
+import numpy as np
+
+from horizonkv_activation_cache import digest, export, save
+from horizonkv_belady import compile_belady, pack, run
+
+
+EMPTY = np.empty(0, dtype=np.int32)
+POLICIES = ("lru", "lfu4", "guard4", "pause", "pause-native")
+
+
+def owner_bit(rid):
+    prefix, owner, _ = rid.split("__")
+    assert prefix == "turnlive" and 0 <= int(owner) < 31
+    return 1 << int(owner)
+
+
+def key(row):
+    return tuple(zip(row["request_ids"], row["decode_steps"], strict=True))
+
+
+def slots(row):
+    value = row["row_arrays"]["slots"]
+    raw = zlib.decompress(base64.b64decode(value["zlib_i32"]))
+    return np.frombuffer(raw, dtype="<i4").reshape(value["shape"])
+
+
+def unique_rows(array):
+    return np.unique(array[array >= 0])
+
+
+@dataclass
+class Frame:
+    writes: np.ndarray
+    prefetch: np.ndarray
+    demands: np.ndarray
+    owners: tuple
+    active: int
+    finished: int
+    expected: tuple
+
+
+def read_tape(probe, frozen):
+    reqs = frozen["waves"][0]
+    last = {x["owner"]: x["rid"] for x in reqs}
+    tapes, occupied, totals = [], None, Counter()
+    with probe.open() as source:
+        for line in source:
+            row = json.loads(line)
+            kind = row["kind"]
+            if kind == "allocation":
+                assert not tapes
+                allocation = row
+                layers = row["layer_count"]
+                tapes = [[] for _ in range(layers)]
+                writes = [[] for _ in tapes]
+                candidates = [None for _ in tapes]
+                selected = [None for _ in tapes]
+                continue
+            if kind not in ("physical_write", "physical_prefetch", "physical_batch", "turn_commit"):
+                continue
+            totals[kind] += 1
+            if kind == "turn_commit":
+                owners = tuple(owner_bit(rid) for rid, _ in key(row))
+                completed = row["completed_owner_mask"]
+                assert completed & ~sum(set(owners)) == 0
+                if occupied is None and any(rid in last.values() and owner_bit(rid) & completed
+                                           for rid, _ in key(row)):
+                    occupied = len(tapes[0])
+                for layer, tape in enumerate(tapes):
+                    frame, demand = selected[layer]
+                    assert key(frame) == key(row)
+                    assert sum(set(owners)) & ~frame["active_or_ready_mask"] == 0
+                    prepared = np.unique(np.concatenate(writes[layer])) if writes[layer] else EMPTY
+                    issued = candidates[layer] if candidates[layer] is not None else EMPTY
+                    assert (len(issued) > 0) == (layer > 0)
+                    tape.append(Frame(prepared, issued, demand, owners, frame["active_or_ready_mask"],
+                                      completed, (frame["prefetch_copies"], frame["miss_copies"])))
+                    writes[layer].clear()
+                    candidates[layer] = selected[layer] = None
+                continue
+            layer = row["layer_id"]
+            assert selected[layer] is None
+            data = slots(row)
+            if kind == "physical_write":
+                if candidates[layer] is not None:
+                    # These were written after issuing asynchronous prefetch.
+                    # Every such write must be disjoint from that issued set.
+                    assert not np.intersect1d(data, candidates[layer]).size
+                writes[layer].append(data.reshape(-1))
+            elif kind == "physical_prefetch":
+                assert candidates[layer] is None
+                candidates[layer] = unique_rows(data)
+            else:
+                assert data.ndim == 2 and data.shape == (len(row["request_ids"]), 2048)
+                assert len(unique_rows(data)) == row["physical_selected"]
+                selected[layer] = row, data
+    assert occupied is not None and all(row is None for row in selected+candidates)
+    assert totals["turn_commit"] * len(tapes) == totals["physical_batch"]
+    assert sum(len(f.owners) for f in tapes[0]) == sum(x["decode_steps"] for x in reqs)
+    return allocation, tapes, occupied, totals
+
+
+def replay(tape, capacity, pool_rows, policy, prefetch, cut, verify):
+    resident = np.zeros(pool_rows, dtype=bool)
+    seen = np.zeros_like(resident)
+    evicted = np.zeros_like(resident)
+    last = np.full(pool_rows, -1, dtype=np.int32)
+    claims = np.zeros(pool_rows, dtype=np.int32)
+    rank = np.zeros(pool_rows, dtype=np.int16)
+    heat = np.zeros(pool_rows, dtype=np.float32)
+    totals, occupied = Counter(), Counter()
+
+    for tick, frame in enumerate(tape):
+        dead = frame.writes
+        resident[dead] = seen[dead] = evicted[dead] = False
+        last[dead], claims[dead], heat[dead] = -1, 0, 0
+        demand = unique_rows(frame.demands)
+        wanted = frame.prefetch if prefetch else EMPTY
+        absent = demand[~resident[demand]]
+        prefetched = wanted[~resident[wanted]]
+        assisted = np.intersect1d(absent, prefetched, assume_unique=True)
+        remaining = np.setdiff1d(absent, assisted, assume_unique=True)
+        moved = np.concatenate((prefetched, remaining))
+        if verify:
+            assert (len(prefetched), len(remaining)) == frame.expected, (
+                tick, len(prefetched), len(remaining), frame.expected
+            )
+        counters = Counter(selected_rows=len(demand), hbm_hits=len(demand)-len(absent),
+                           prefetch_consumed=len(assisted), prefetch_rows=len(prefetched),
+                           wasted_prefetch_rows=len(prefetched)-len(assisted),
+                           demand_rows=len(remaining), repeated_rows=int(seen[moved].sum()),
+                           reload_after_eviction=int(evicted[moved].sum()))
+        seen[moved] = True
+        evicted[moved] = False
+        prev = last[demand]
+        if policy in ("lfu4", "guard4"):
+            heat[demand] = 1+heat[demand]*np.exp2((prev-tick)/4)
+        last[demand] = tick
+        if policy.startswith("pause"):
+            rank[demand] = -2048
+            for data, owner in zip(frame.demands, frame.owners, strict=True):
+                found = data >= 0
+                claims[data[found]] |= owner
+                np.maximum.at(rank, data[found], -np.flatnonzero(found))
+        resident[demand] = True
+        eligible = np.flatnonzero(resident)
+        excess = len(eligible)-capacity
+        if excess > 0:
+            recent = last[eligible]
+            age = tick-recent
+            if policy.startswith("pause"):
+                active = frame.active & ~frame.finished
+                age = np.where(claims[eligible] & active, age, 4*age+3)
+                if policy == "pause-native":
+                    rank_key = np.where(recent == tick, rank[eligible], 0)
+                    order = np.lexsort((eligible, rank_key, recent, -age))
+                else:
+                    order = np.lexsort((eligible, recent, -age))
+            elif policy in ("lfu4", "guard4"):
+                score = heat[eligible]*np.exp2(-age/4)
+                if policy == "guard4":
+                    protect = (age <= 2) & (score >= 1.5)
+                    order = np.lexsort((eligible, recent, score, protect))
+                else:
+                    order = np.lexsort((eligible, recent, score))
+            else:
+                order = np.lexsort((eligible, recent))
+            victims = eligible[order[:excess]]
+            resident[victims] = False
+            evicted[victims] = True
+            counters["evictions"] = excess
+        totals.update(counters)
+        if tick < cut:
+            occupied.update(counters)
+    return totals, occupied
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--probe", type=Path, required=True)
+    p.add_argument("--frozen", type=Path, required=True)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--capacities", nargs="*", type=int, default=())
+    cfg = p.parse_args()
+    frozen = json.loads(cfg.frozen.read_text())
+    assert frozen["defer_eviction"] and frozen["capture_physical"]
+    allocation, tapes, occupied, counts = read_tape(cfg.probe, frozen)
+    layers = len(tapes)
+    assert layers == allocation["layer_count"]
+    row_bytes = 2048
+    budget = allocation["persistent_hbm_main_kv_bytes"] // (layers*row_bytes)
+    pool_rows = allocation["host_main_kv_bytes"] // (layers*row_bytes)
+    capacities = sorted({budget, *cfg.capacities})
+    assert capacities[0] > 0 and capacities[-1] <= pool_rows
+    cfg.out.mkdir(parents=True, exist_ok=True)
+    belady = compile_belady(cfg.out)
+    results = []
+    audit_frames = 0
+    for layer, tape in enumerate(tapes):
+        for prefetch in (0, 512):
+            case = [unique_rows(np.concatenate((f.demands.reshape(-1), f.prefetch if prefetch else EMPTY)))
+                    for f in tape]
+            writes = [f.writes for f in tape]
+            full_pack = pack(case, writes)
+            active_pack = pack(case[:occupied], writes[:occupied])
+            for budget_rows in capacities:
+                bounds = {}
+                for window, packed in (("full", full_pack), ("occupied", active_pack)):
+                    hits = run(belady, budget_rows, packed)
+                    bounds[window] = int(hits.size-hits.sum())
+                for policy in POLICIES:
+                    # Charge the score buffer for the rank-aware arm.
+                    rank_rows = (4*(budget_rows+4*2048)+row_bytes-1)//row_bytes if policy=="pause-native" else 0
+                    verify = policy=="lru" and prefetch==512 and budget_rows==budget
+                    all_stats, pre_tail = replay(tape, budget_rows-rank_rows, pool_rows,
+                                                 policy,prefetch,occupied,verify)
+                    if verify:
+                        audit_frames += len(tape)
+                    for window, stats, steps in (
+                        ("full", all_stats, len(tape)),
+                        ("occupied", pre_tail, occupied),
+                    ):
+                        lower = bounds[window]
+                        assert stats["demand_rows"]+stats["prefetch_rows"] >= lower
+                        results.append(dict(layer=layer, steps=steps, window=window, prefetch=prefetch,
+                            capacity=budget_rows, metadata_rows=rank_rows, policy=policy,
+                            belady_rows=lower, evictions=stats["evictions"],
+                            **{k:v for k,v in stats.items() if k!="evictions"}))
+        print(f"Replayed physical layer {layer}", flush=True)
+    assert audit_frames == counts["physical_batch"]
+    export(cfg.out/"physical-replay.csv",results)
+    save(cfg.out/"manifest.json",dict(probe_digest=digest(cfg.probe),frozen_digest=digest(cfg.frozen),
+        script_digest=digest(Path(__file__)), source_commit=subprocess.check_output(
+            ["git","rev-parse","HEAD"],text=True).strip(), capacities=capacities,
+        verified_live_lru_frames=audit_frames, events=counts, occupied_steps=occupied,
+        model_steps=counts["turn_commit"], logical_pool_rows=pool_rows,
+        row_bytes=row_bytes, device="CPU", rows=len(results)))
+
+
+if __name__ == "__main__":
+    main()
