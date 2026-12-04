@@ -29,8 +29,8 @@ def key(row):
     return tuple(zip(row["request_ids"], row["decode_steps"], strict=True))
 
 
-def slots(row):
-    value = row["row_arrays"]["slots"]
+def decode_rows(row, name="slots"):
+    value = row["row_arrays"][name]
     raw = zlib.decompress(base64.b64decode(value["zlib_i32"]))
     return np.frombuffer(raw, dtype="<i4").reshape(value["shape"])
 
@@ -91,7 +91,7 @@ def read_tape(probe, frozen):
                 continue
             layer = row["layer_id"]
             assert selected[layer] is None
-            data = slots(row)
+            data = decode_rows(row)
             if kind == "physical_write":
                 if candidates[layer] is not None:
                     # These were written after issuing asynchronous prefetch.
@@ -186,6 +186,22 @@ def replay(tape, capacity, pool_rows, policy, prefetch, cut, verify):
     return totals, occupied
 
 
+def oracle_stats(hits, demand_mask, prefetch_mask):
+    present = hits != 0
+    issued = prefetch_mask & ~present
+    assisted = issued & demand_mask
+    remaining = demand_mask & ~present & ~prefetch_mask
+    tracked = dict(
+        belady_rows=int((~present).sum()),
+        belady_hbm_hits=int((present & demand_mask).sum()),
+        belady_prefetch_rows=int(issued.sum()),
+        belady_prefetch_consumed=int(assisted.sum()),
+        belady_demand_rows=int(remaining.sum()),
+    )
+    assert tracked["belady_rows"] == tracked["belady_prefetch_rows"] + tracked["belady_demand_rows"]
+    return tracked
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--probe", type=Path, required=True)
@@ -209,8 +225,19 @@ def main():
     audit_frames = 0
     for layer, tape in enumerate(tapes):
         for prefetch in (0, 512):
-            case = [unique_rows(np.concatenate((f.demands.reshape(-1), f.prefetch if prefetch else EMPTY)))
-                    for f in tape]
+            truth = [unique_rows(f.demands) for f in tape]
+            issued = [f.prefetch if prefetch else EMPTY for f in tape]
+            case = [np.union1d(d, p) for d, p in zip(truth, issued, strict=True)]
+            demand_mask, prefetch_mask = [], []
+            for access, demand, predicted in zip(case, truth, issued, strict=True):
+                d_mask = np.zeros(access.size, dtype=bool)
+                p_mask = np.zeros_like(d_mask)
+                d_mask[np.searchsorted(access, demand)] = True
+                p_mask[np.searchsorted(access, predicted)] = True
+                demand_mask.append(d_mask)
+                prefetch_mask.append(p_mask)
+            demand_mask = np.concatenate(demand_mask)
+            prefetch_mask = np.concatenate(prefetch_mask)
             writes = [f.writes for f in tape]
             full_pack = pack(case, writes)
             active_pack = pack(case[:occupied], writes[:occupied])
@@ -218,7 +245,8 @@ def main():
                 bounds = {}
                 for window, packed in (("full", full_pack), ("occupied", active_pack)):
                     hits = run(belady, budget_rows, packed)
-                    bounds[window] = int(hits.size-hits.sum())
+                    bounds[window] = oracle_stats(hits, demand_mask[:hits.size],
+                                                  prefetch_mask[:hits.size])
                 for policy in POLICIES:
                     # Charge the score buffer for the rank-aware arm.
                     rank_rows = (4*(budget_rows+4*2048)+row_bytes-1)//row_bytes if policy=="pause-native" else 0
@@ -232,10 +260,10 @@ def main():
                         ("occupied", pre_tail, occupied),
                     ):
                         lower = bounds[window]
-                        assert stats["demand_rows"]+stats["prefetch_rows"] >= lower
+                        assert stats["demand_rows"]+stats["prefetch_rows"] >= lower["belady_rows"]
                         results.append(dict(layer=layer, steps=steps, window=window, prefetch=prefetch,
                             capacity=budget_rows, metadata_rows=rank_rows, policy=policy,
-                            belady_rows=lower, evictions=stats["evictions"],
+                            **lower, evictions=stats["evictions"],
                             **{k:v for k,v in stats.items() if k!="evictions"}))
         print(f"Replayed physical layer {layer}", flush=True)
     assert audit_frames == counts["physical_batch"]
