@@ -29,6 +29,8 @@ HISTORY_TIES = {
     for base, suffix in (("lru", ""), ("pause", ""), ("pause", "-native"))
     for signal in ("incumbent", "recent4")
 }
+BRIDGE_POLICIES = ("pause-bridge", "pause-bridge-native")
+RECENT_COUNTS = np.array([i.bit_count() for i in range(16)], dtype=np.int8)
 
 
 def owner_bit(rid):
@@ -147,6 +149,7 @@ def replay(tape, capacity, pool_rows, policy, prefetch, cut, verify, *,
     confirmed = np.zeros_like(resident) if bonus else None
     history_tie = HISTORY_TIES.get(policy)
     preferred = np.zeros_like(resident) if history_tie else None
+    history = np.zeros(pool_rows, dtype=np.uint8) if policy in BRIDGE_POLICIES else None
     next_touch = np.full(pool_rows, NO_NEXT, dtype=np.int32) if future is not None else None
     totals, occupied = Counter(), Counter()
 
@@ -174,6 +177,10 @@ def replay(tape, capacity, pool_rows, policy, prefetch, cut, verify, *,
         seen[moved] = True
         evicted[moved] = False
         prev = last[demand]
+        if history is not None:
+            history[dead] = 0
+            gap = np.minimum(tick - prev, 5)
+            history[demand] = ((history[demand] << gap) | 1) & 31
         if history_tie == "incumbent":
             preferred[demand] = resident[demand]
         elif history_tie == "recent4":
@@ -241,6 +248,18 @@ def replay(tape, capacity, pool_rows, policy, prefetch, cut, verify, *,
                 priority = np.where(following <= horizon, -following, -horizon - 1)
                 order = order[np.argsort(priority, kind="stable")]
             victim_indexes = order[:excess]
+            if history is not None:
+                # Only trade an active, repeatedly used resident that skipped
+                # this step for a newly consumed row with no recent history.
+                streak = history[eligible]
+                old_hot = (age == 1) & (RECENT_COUNTS[streak & 15] >= 3)
+                new_cold = (age == 0) & (streak == 1)
+                recover = np.flatnonzero(old_hot[victim_indexes])
+                survivors = order[excess:]
+                bypass = survivors[new_cold[survivors]]
+                swaps = min(len(recover), len(bypass))
+                if swaps:
+                    victim_indexes[recover[-swaps:]] = bypass[:swaps]
             victims = eligible[victim_indexes]
             resident[victims] = False
             claims[victims] = 0
@@ -280,7 +299,8 @@ def main():
     p.add_argument("--jobs", type=int, default=1)
     p.add_argument("--capacities", nargs="*", type=int, default=())
     p.add_argument("--policies", nargs="+",
-                   choices=(*POLICIES, *CONFIRMATION_BONUSES, *HISTORY_TIES), default=POLICIES)
+                   choices=(*POLICIES, *CONFIRMATION_BONUSES, *HISTORY_TIES, *BRIDGE_POLICIES),
+                   default=POLICIES)
     p.add_argument("--prefetch-options", nargs="+", type=int, choices=(0, 512), default=(0, 512))
     cfg = p.parse_args()
     if cfg.jobs < 1:
@@ -340,6 +360,9 @@ def main():
                         metadata_bytes += (budget_rows + 4 * (2048 + prefetch) + 7) // 8
                         if HISTORY_TIES[policy] == "recent4":
                             metadata_bytes += 4 * pool_rows
+                    if policy in BRIDGE_POLICIES:
+                        # Pack recent use and the timestamp in one word per ID.
+                        metadata_bytes += 4 * pool_rows
                     metadata_rows = (metadata_bytes + row_bytes - 1) // row_bytes
                     verify = prefetch == 512 and budget_rows == budget and (
                         policy == "lru" or (policy == "pause" and pause_rows is not None)
