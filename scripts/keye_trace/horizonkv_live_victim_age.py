@@ -18,7 +18,7 @@ from horizonkv_live_reuse_window import future_touches
 
 COUNTERS = (
     "pressure_steps", "evictions", "hot_evictions", "hot_new_evictions",
-    "budget_saves", "newest_tie_saves",
+    "budget_saves", "cutoff_tie_saves", "newest_tie_saves",
 )
 
 
@@ -42,6 +42,8 @@ def measure_layer(item, *, pool_rows, budgets, cut, reference):
             removed = np.zeros(len(pool), dtype=bool)
             removed[evicted] = True
             newest = ages == 0
+            # LRU can have both evicted and retained rows in only one age bucket.
+            at_cutoff = ages == ages[evicted].min()
             distance = next_use[pool] - tick
             for horizon, total in totals.items():
                 soon = distance <= horizon
@@ -49,12 +51,15 @@ def measure_layer(item, *, pool_rows, budgets, cut, reference):
                 cold_kept = np.count_nonzero(~removed & ~soon)
                 hot_new_victims = np.count_nonzero(newest & removed & soon)
                 cold_new_kept = np.count_nonzero(newest & ~removed & ~soon)
+                hot_cut_victims = np.count_nonzero(at_cutoff & removed & soon)
+                cold_cut_kept = np.count_nonzero(at_cutoff & ~removed & ~soon)
                 total.update(
                     pressure_steps=1,
                     evictions=len(evicted),
                     hot_evictions=hot_victims,
                     hot_new_evictions=hot_new_victims,
                     budget_saves=min(hot_victims, cold_kept),
+                    cutoff_tie_saves=min(hot_cut_victims, cold_cut_kept),
                     newest_tie_saves=min(hot_new_victims, cold_new_kept),
                 )
 
@@ -62,7 +67,8 @@ def measure_layer(item, *, pool_rows, budgets, cut, reference):
                           commit_observer=observe)
         assert tuple(stats[field] for field in ("prefetch_rows", "demand_rows")) == reference[layer, capacity]
         for horizon, total in totals.items():
-            assert total["newest_tie_saves"] <= total["budget_saves"] <= total["hot_evictions"]
+            assert (total["newest_tie_saves"] <= total["cutoff_tie_saves"]
+                    <= total["budget_saves"] <= total["hot_evictions"])
             outputs.append(dict(layer=layer, capacity=capacity, horizon=horizon,
                                 **{key: total[key] for key in COUNTERS}))
     return outputs
