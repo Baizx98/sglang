@@ -53,7 +53,9 @@ def count_groups(SlotIds, Last, Owner, Paused, Bins, Groups, N, Tick,
 
 
 @triton.jit
-def group_cut(Bins, Cut, Tied, RetireCount, Capacity, NB: tl.constexpr):
+def group_cut(Bins, Cut, Tied, RetireCount, Capacity, NB: tl.constexpr, Misses=None):
+    if Misses is not None:
+        Capacity -= tl.load(Misses)
     b=tl.arange(0,NB)
     hist=tl.load(Bins+b)
     cumulative=tl.cumsum(hist,axis=0)

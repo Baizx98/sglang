@@ -93,6 +93,8 @@ def launch(root, mode, cfg, schedule):
         opts["KEYE_HORIZON_TURN_DEFER_COMMIT"] = "1"
     if cfg.capture_physical:
         opts["KEYE_HORIZON_PHYSICAL_TRACE"] = "1"
+    if cfg.shared_staging:
+        opts["KEYE_HORIZON_TURN_COMPACT"] = "1"
     if cfg.dynamic:
         turns=defaultdict(list)
         for req in schedule[0]:
@@ -292,6 +294,8 @@ def main():
                    help="Commit GPU cache eviction after sampling and request completion")
     p.add_argument("--capture-physical", action="store_true",
                    help="Record actual KV row identities and writes for offline replay")
+    p.add_argument("--shared-staging", action="store_true",
+                   help="Share adjacent-layer prefetch buffers and place true KV misses directly")
     p.add_argument("--startup-timeout", type=float, default=720,
                    help="Maximum seconds to wait for the model worker")
     p.add_argument("--cpu-offload-gb", type=int, default=28,
@@ -311,6 +315,8 @@ def main():
         p.error("--defer-eviction requires --device-cache")
     if cfg.capture_physical and not cfg.defer_eviction:
         p.error("--capture-physical requires --defer-eviction")
+    if cfg.shared_staging and not cfg.defer_eviction:
+        p.error("--shared-staging requires --defer-eviction for the batch completion hook")
     if cfg.startup_timeout <= 0:
         p.error("--startup-timeout must be positive")
     if cfg.cpu_offload_gb < 0:
@@ -328,7 +334,7 @@ def main():
         tail_steps=cfg.tail_steps,prime=cfg.prime,device_cache=cfg.device_cache,dynamic=cfg.dynamic,
         defer_eviction=cfg.defer_eviction,startup_timeout=cfg.startup_timeout,
         cpu_offload_gb=cfg.cpu_offload_gb,mem_fraction_static=cfg.mem_fraction_static,
-        capture_physical=cfg.capture_physical,
+        capture_physical=cfg.capture_physical, shared_staging=cfg.shared_staging,
         waves=[[{k:v for k,v in r.items() if k!="input_ids"} for r in w] for w in schedule])
     frozen_path = cfg.out/"frozen.json"
     if frozen_path.exists():
@@ -337,6 +343,7 @@ def main():
         previous.setdefault("mem_fraction_static", 0.90)
         previous.setdefault("defer_eviction", False)
         previous.setdefault("capture_physical", False)
+        previous.setdefault("shared_staging", False)
         previous.setdefault("cohort", "swe")
         # Startup timeout does not affect requests, runtime or GPU allocation.
         comparable = {k for k in frozen if k != "startup_timeout"}

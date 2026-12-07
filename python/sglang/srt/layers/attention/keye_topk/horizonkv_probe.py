@@ -272,7 +272,8 @@ class TurnResidency:
 
 
 class HostLayer:
-    def __init__(self, size, heads, dim, dtype, device, capacity, prefetch_width=0):
+    def __init__(self, size, heads, dim, dtype, device, capacity, prefetch_width=0, *,
+                 shared_staging=None, gross_rows=None):
         self.k = torch.zeros((size, heads, dim), dtype=dtype, pin_memory=True)
         self.v = torch.zeros_like(self.k, pin_memory=True)
         self.device = device
@@ -286,14 +287,22 @@ class HostLayer:
         self.gpu = None
         self.gpu_prefetch_fingerprint = None
         if os.getenv("KEYE_HORIZON_TURN_GPU") == "1":
-            from .turn_gpu import LiveCache
-
             if not mode:
                 raise ValueError("GPU turn storage requires an explicit turn policy")
-            self.gpu = LiveCache(self.k,self.v,capacity,int(os.getenv("KEYE_HORIZON_TURN_BATCH","4")),
-                                 prefetch_width,int(os.getenv("KEYE_HORIZON_TURN_TICKS","192")),
-                                 device,mode=="pause",
-                                 defer_commit=os.getenv("KEYE_HORIZON_TURN_DEFER_COMMIT") == "1")
+            batch = int(os.getenv("KEYE_HORIZON_TURN_BATCH", "4"))
+            ticks = int(os.getenv("KEYE_HORIZON_TURN_TICKS", "192"))
+            if shared_staging is not None:
+                from .compact_turn_gpu import CompactLiveCache
+
+                self.gpu = CompactLiveCache(self.k, self.v, gross_rows, batch, prefetch_width,
+                                            ticks, device, mode == "pause", shared_staging)
+            else:
+                from .turn_gpu import LiveCache
+
+                self.gpu = LiveCache(
+                    self.k, self.v, capacity, batch, prefetch_width, ticks, device, mode == "pause",
+                    defer_commit=os.getenv("KEYE_HORIZON_TURN_DEFER_COMMIT") == "1",
+                )
             self.capacity = self.gpu.capacity
             self.hot_k,self.hot_v = self.gpu.k,self.gpu.v
             self.turn_residency = None
@@ -592,6 +601,22 @@ class HostStore:
             raise ValueError("Canonical Keye prefetch width must be between 0 and 3071")
         if ab and os.getenv("KEYE_HORIZON_TURN_GPU")=="1":
             raise ValueError("The live GPU cache is separate from the eviction study")
+        shared = os.getenv("KEYE_HORIZON_TURN_COMPACT") == "1"
+        banks = None
+        gross_rows = None
+        if shared:
+            if not deferred or ab or not self.prefetch_width:
+                raise ValueError("Compact GPU staging requires canonical prefetch and the completion hook")
+            batch = int(os.getenv("KEYE_HORIZON_TURN_BATCH", "4"))
+            p_rows = batch * self.prefetch_width
+            shared_rows = 2 * p_rows
+            original_rows = capacity + batch * (2048 + self.prefetch_width)
+            gross_rows = original_rows - (shared_rows + pool.layer_num - 1) // pool.layer_num
+            banks = [
+                tuple(torch.empty((p_rows, pool.head_num, pool.head_dim),
+                                  device=pool.device, dtype=pool.dtype) for _ in range(2))
+                for _ in range(2)
+            ]
         self.layers = [
             HostLayer(
                 pool.size + pool.page_size,
@@ -601,8 +626,10 @@ class HostStore:
                 pool.device,
                 capacity * max_requests,
                 self.prefetch_width,
+                shared_staging=banks[index % 2] if banks is not None else None,
+                gross_rows=gross_rows,
             )
-            for _ in range(pool.layer_num)
+            for index in range(pool.layer_num)
         ]
         self.start_layer = pool.start_layer
         self.device = pool.device
@@ -617,6 +644,14 @@ class HostStore:
             self.studies = [
                 LayerStudy(layer, capacity, max_requests, stream) for layer in self.layers
             ]
+        shared_bytes = (sum(tensor.nbytes for bank in banks for tensor in bank)
+                        if banks is not None else 0)
+        main_bytes = shared_bytes + sum(layer.hot_k.nbytes + layer.hot_v.nbytes
+                                        for layer in self.layers if layer.gpu)
+        metadata_bytes = sum(layer.gpu.metadata_bytes for layer in self.layers if layer.gpu)
+        if shared:
+            row_bytes = self.layers[0].k[0].numel() * self.layers[0].k.element_size() * 2
+            assert main_bytes + metadata_bytes <= original_rows * pool.layer_num * row_bytes
         emit(
             {
                 "kind": "allocation",
@@ -627,9 +662,9 @@ class HostStore:
                 "persistent_hbm_main_kv_bytes": sum(
                     layer.capacity*layer.k[0].numel()*layer.k.element_size()*2 for layer in self.layers
                 ),
-                "gpu_cache_metadata_bytes":sum(layer.gpu.metadata_bytes for layer in self.layers if layer.gpu),
-                "gpu_reserved_main_kv_bytes":sum(layer.hot_k.nbytes+layer.hot_v.nbytes
-                                                for layer in self.layers if layer.gpu),
+                "gpu_cache_metadata_bytes": metadata_bytes,
+                "gpu_reserved_main_kv_bytes": main_bytes,
+                **({"gpu_shared_prefetch_bytes": shared_bytes} if shared else {}),
                 "cache_capacity_tokens_per_layer": capacity,
                 "logical_pool_tokens": pool.size,
                 "layer_count": pool.layer_num,
