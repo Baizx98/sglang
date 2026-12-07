@@ -17,17 +17,23 @@ from run_horizonkv_shared_prefix_live import GPUS, SEED
 MODES = ("lru", "pause")
 PREFIX = "turnlive__"
 OWNERS = ((0,1,2,3),(2,3,4,5),(0,1,4,5))*2
+COHORTS = {
+    "swe": ("SWE-bench Verified", OWNERS),
+    "chat": ("LMSYS-Chat-1M", ((0, 1, 2, 3),) * 4),
+}
 
 
-def waves(source, steps, tail_steps):
+def waves(source, steps, tail_steps, cohort="swe"):
+    dataset, schedule_owners = COHORTS[cohort]
     sessions=defaultdict(list)
     for item in jsonl(source):
-        if item["split"]=="test" and item["dataset"]=="SWE-bench Verified":
+        if item["split"]=="test" and item["dataset"]==dataset:
             sessions[item["session"]].append(item)
-    assert len(sessions)==6 and all(len(group)==4 for group in sessions.values())
+    assert len(sessions) == len({owner for group in schedule_owners for owner in group})
+    assert all(len(group) == 4 for group in sessions.values())
     orders=[iter(sorted(rows,key=lambda row:row["turn"])) for _,rows in sorted(sessions.items())]
     schedule=[]
-    for i,owners in enumerate(OWNERS):
+    for owners in schedule_owners:
         requests=[]
         for position,owner in enumerate(owners):
             row=next(orders[owner])
@@ -37,7 +43,7 @@ def waves(source, steps, tail_steps):
                  source_rid=row["source_rid"],sha256=row["input_sha256"]))
         schedule.append(requests)
     assert all(next(it,None) is None for it in orders)
-    assert len({r["sha256"] for g in schedule for r in g})==24
+    assert len({r["sha256"] for g in schedule for r in g}) == sum(map(len, schedule))
     return schedule
 
 
@@ -244,6 +250,7 @@ def main():
     signal.signal(signal.SIGTERM,interrupted)
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--capture",required=True,type=Path)
+    p.add_argument("--cohort", choices=COHORTS, default="swe")
     p.add_argument("--out",required=True,type=Path)
     p.add_argument("--port",type=int,default=31414)
     p.add_argument("--capacity",type=int,default=2048)
@@ -284,14 +291,14 @@ def main():
         p.error("--cpu-offload-gb must be nonnegative")
     if not 0 < cfg.mem_fraction_static < 1:
         p.error("--mem-fraction-static must be between 0 and 1")
-    schedule=waves(source,cfg.steps,cfg.tail_steps)
+    schedule=waves(source,cfg.steps,cfg.tail_steps,cfg.cohort)
     if cfg.dynamic:
         indexed=defaultdict(list)
         for wave in schedule:
             for req in wave:
                 indexed[req["owner"]].append(req)
         schedule=[[req for _,turns in sorted(indexed.items()) for req in turns]]
-    frozen = dict(seed=SEED,source=digest(source),capacity=cfg.capacity,steps=cfg.steps,
+    frozen = dict(seed=SEED,source=digest(source),cohort=cfg.cohort,capacity=cfg.capacity,steps=cfg.steps,
         tail_steps=cfg.tail_steps,prime=cfg.prime,device_cache=cfg.device_cache,dynamic=cfg.dynamic,
         defer_eviction=cfg.defer_eviction,startup_timeout=cfg.startup_timeout,
         cpu_offload_gb=cfg.cpu_offload_gb,mem_fraction_static=cfg.mem_fraction_static,
@@ -304,6 +311,7 @@ def main():
         previous.setdefault("mem_fraction_static", 0.90)
         previous.setdefault("defer_eviction", False)
         previous.setdefault("capture_physical", False)
+        previous.setdefault("cohort", "swe")
         # Startup timeout does not affect requests, runtime or GPU allocation.
         comparable = {k for k in frozen if k != "startup_timeout"}
         if cfg.mode == "audit":
