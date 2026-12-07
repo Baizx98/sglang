@@ -60,7 +60,7 @@ class Arena:
         assert self.held <= self.rows
 
 
-def replay(tape, persistent, arena_rows, pool_rows, mode, cut, verify):
+def replay(tape, persistent, arena_rows, pool_rows, mode, cut, verify, *, observer=None):
     cache = Arena(pool_rows, arena_rows)
     totals = defaultdict(Counter)
     peaks = defaultdict(int)
@@ -115,6 +115,8 @@ def replay(tape, persistent, arena_rows, pool_rows, mode, cut, verify):
         cache.held -= len(unused)
         commit = cache.trim(persistent, EMPTY) if mode == "static" else EMPTY
         stats["evictions"] = len(pre_victims) + len(demand_victims) + len(commit)
+        if observer is not None:
+            observer(tick, batch, stats, len(pre_victims), len(demand_victims))
         windows = ["full"]
         if tick < cut:
             windows.append("occupied")
