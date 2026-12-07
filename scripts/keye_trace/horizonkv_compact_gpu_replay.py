@@ -3,6 +3,7 @@
 import argparse
 import csv
 import json
+import os
 from pathlib import Path
 import subprocess
 
@@ -19,6 +20,20 @@ LAYERS = (1, 12, 24, 36, 47)
 REPEATS = 11
 ROW_WIDTH = 512
 K, P, B = 2048, 512, 4
+
+
+def require_exclusive_device():
+    processes = subprocess.check_output(
+        ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader,nounits"],
+        text=True,
+    )
+    others = []
+    for line in processes.splitlines():
+        uuid, _, pid = line.partition(",")
+        if uuid.strip() == GPU and int(pid) != os.getpid():
+            others.append(int(pid))
+    if others:
+        raise RuntimeError(f"A6000 timing requires an idle device; other compute PIDs: {others}")
 
 
 def prepare(tape):
@@ -114,6 +129,7 @@ def main():
     p.add_argument("--run", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     cfg = p.parse_args()
+    require_exclusive_device()
     properties = torch.cuda.get_device_properties(0)
     assert str(properties.uuid).removeprefix("GPU-") == GPU.removeprefix("GPU-")
     audited = cfg.run / "verified-compact.json"
@@ -144,9 +160,11 @@ def main():
                 expected[int(row["layer"]), row["policy"]] = prefetch_rows, demand_rows, assist
     output = []
     for layer in LAYERS:
+        require_exclusive_device()
         output.extend(paired_layer(layer, tapes[layer], cut, pool_rows, gross,
                                    verification["persistent_rows"], max_ticks,
                                    {name: tuple(expected[layer, name]) for name in ("lru", "pause")}))
+        require_exclusive_device()
     cfg.out.mkdir(parents=True, exist_ok=True)
     export(cfg.out / "gpu-path.csv", output)
     save(cfg.out / "manifest.json", dict(
