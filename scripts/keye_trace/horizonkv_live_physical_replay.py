@@ -135,9 +135,11 @@ def read_tape(probe, frozen, pause_rows=None):
 
 
 def replay(tape, capacity, pool_rows, policy, prefetch, cut, verify, *,
-           future=None, horizon=None, admit_prefetch=False, commit_observer=None):
+           future=None, horizon=None, admit_prefetch=False, commit_observer=None,
+           admission=None):
     assert (future is None) == (horizon is None)
     assert not admit_prefetch or future is not None
+    assert admission is None or (policy.startswith("pause") and future is None and policy not in BRIDGE_POLICIES)
     resident = np.zeros(pool_rows, dtype=bool)
     seen = np.zeros_like(resident)
     evicted = np.zeros_like(resident)
@@ -260,6 +262,10 @@ def replay(tape, capacity, pool_rows, policy, prefetch, cut, verify, *,
                 swaps = min(len(recover), len(bypass))
                 if swaps:
                     victim_indexes[recover[-swaps:]] = bypass[:swaps]
+            if admission is not None:
+                victim_indexes = admission(tick, eligible, tick - recent,
+                                           (claims[eligible] & active) != 0, absent,
+                                           order, excess)
             victims = eligible[victim_indexes]
             resident[victims] = False
             claims[victims] = 0
