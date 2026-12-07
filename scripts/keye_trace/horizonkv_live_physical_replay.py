@@ -65,11 +65,13 @@ class Frame:
     pause_expected: tuple | None
     late_writes: np.ndarray | None = None
     early_writes: np.ndarray | None = None
+    origins: np.ndarray | None = None
 
 
-def read_tape(probe, frozen, pause_rows=None):
+def read_tape(probe, frozen, pause_rows=None, *, token_origins=False):
     reqs = frozen["waves"][0]
     last = {x["owner"]: x["rid"] for x in reqs}
+    prompt_lengths = {x["rid"]: x["prompt_tokens"] for x in reqs} if token_origins else None
     tapes, occupied, totals = [], None, Counter()
     with probe.open() as source:
         for line in source:
@@ -111,9 +113,24 @@ def read_tape(probe, frozen, pause_rows=None):
                                       "physical_selected", "active_or_ready_mask"):
                             assert paired[field] == frame[field], (layer, key(frame), field)
                         pause_expected = paired["prefetch_copies"], paired["miss_copies"]
+                    origins = None
+                    if prompt_lengths is not None:
+                        positions = decode_rows(frame, "positions")
+                        origins = np.zeros(positions.shape, dtype=np.uint8)
+                        assert positions.shape == demand.shape
+                        assert np.array_equal(positions >= 0, demand >= 0)
+                        for i, ((rid, step), context) in enumerate(zip(
+                            key(frame), frame["context_tokens"], strict=True
+                        )):
+                            prompt = prompt_lengths[rid]
+                            assert context == prompt + step + 1
+                            assert (positions[i] < context).all()
+                            origins[i, positions[i] >= 0] = 1
+                            origins[i, positions[i] >= prompt] = 2
+                            origins[i, positions[i] == context - 1] = 4
                     tape.append(Frame(prepared, issued, demand, owners, frame["active_or_ready_mask"],
                                       completed, (frame["prefetch_copies"], frame["miss_copies"]),
-                                      pause_expected, late, early))
+                                      pause_expected, late, early, origins))
                     writes[layer].clear()
                     late_writes[layer].clear()
                     candidates[layer] = selected[layer] = None
