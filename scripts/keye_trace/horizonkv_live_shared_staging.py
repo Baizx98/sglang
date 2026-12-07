@@ -17,11 +17,16 @@ def layer_replay(item, *, capacities, reserve_rows, layer_count, pool_rows, cut)
     rows = []
     for capacity in capacities:
         layer_budget = capacity + reserve_rows
-        # Optimistic single combined staging buffer, or one demand buffer and
-        # the two adjacent prefetch buffers alive at this execution order.
-        for name, shared in (("pooled-one", reserve_rows), ("pooled-split", 4 * (2048 + 2 * 512))):
+        # A fused demand allocator can place all true misses directly into
+        # persistent slots: the entire demand set fits, and LRU never evicts
+        # the current set at commit. Only the two P lists must be staged.
+        layouts = (("pooled-one", reserve_rows),
+                   ("pooled-split", 4 * (2048 + 2 * 512)),
+                   ("pooled-prefetch-only", 4 * 2 * 512))
+        for name, shared in layouts:
             persistent = (layer_budget * layer_count - shared) // layer_count
             assert persistent * layer_count + shared <= layer_budget * layer_count
+            assert persistent >= 4 * 2048
             totals, peaks, frames = replay(tape, persistent, persistent + reserve_rows,
                                            pool_rows, "static", cut, False)
             for window, stats in totals.items():
@@ -29,6 +34,7 @@ def layer_replay(item, *, capacities, reserve_rows, layer_count, pool_rows, cut)
                 rows.append(dict(layer=layer, window=window, steps=frames[window],
                                  capacity=capacity, policy=name, shared_rows=shared,
                                  persistent_rows=persistent, total_rows=layer_budget,
+                                 staged_to_persistent_rows=stats["prefetch_consumed"],
                                  **{k: stats[k] for k in COUNTERS}))
     return rows
 
@@ -66,7 +72,8 @@ def main():
         arena_manifest_digest=digest(cfg.arena / "manifest.json"),
         capacities=manifest["capacities"], row_bytes=manifest["row_bytes"],
         occupied_steps=cut, rows=len(rows),
-        contract="HBM traffic with zero slot relocation cost and ideal shared staging lifetime",
+        contract="All current demands fit in persistent LRU; ignore relocation time and count "
+                 "prefetched rows consumed as the copies for separately staged contiguous buffers.",
     ))
 
 
