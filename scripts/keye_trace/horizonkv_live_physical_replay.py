@@ -133,7 +133,7 @@ def read_tape(probe, frozen, pause_rows=None):
 
 
 def replay(tape, capacity, pool_rows, policy, prefetch, cut, verify, *,
-           future=None, horizon=None, admit_prefetch=False):
+           future=None, horizon=None, admit_prefetch=False, commit_observer=None):
     assert (future is None) == (horizon is None)
     assert not admit_prefetch or future is not None
     resident = np.zeros(pool_rows, dtype=bool)
@@ -240,11 +240,15 @@ def replay(tape, capacity, pool_rows, policy, prefetch, cut, verify, *,
                 following = next_touch[eligible[order]] - tick
                 priority = np.where(following <= horizon, -following, -horizon - 1)
                 order = order[np.argsort(priority, kind="stable")]
-            victims = eligible[order[:excess]]
+            victim_indexes = order[:excess]
+            victims = eligible[victim_indexes]
             resident[victims] = False
             claims[victims] = 0
             evicted[victims] = True
             counters["evictions"] = excess
+        if commit_observer is not None:
+            commit_observer(tick, frame, eligible, tick - last[eligible],
+                            victim_indexes if excess > 0 else EMPTY)
         totals.update(counters)
         if tick < cut:
             occupied.update(counters)
