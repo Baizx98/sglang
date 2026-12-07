@@ -17,6 +17,7 @@ from horizonkv_belady import compile_belady, pack, run
 
 
 EMPTY = np.empty(0, dtype=np.int32)
+NO_NEXT = np.iinfo(np.int32).max
 POLICIES = ("lru", "lfu4", "guard4", "pause", "pause-native")
 CONFIRMATION_BONUSES = {
     f"{base}-confirm-{bonus}": bonus
@@ -126,7 +127,10 @@ def read_tape(probe, frozen, pause_rows=None):
     return allocation, tapes, occupied, totals
 
 
-def replay(tape, capacity, pool_rows, policy, prefetch, cut, verify):
+def replay(tape, capacity, pool_rows, policy, prefetch, cut, verify, *,
+           future=None, horizon=None, admit_prefetch=False):
+    assert (future is None) == (horizon is None)
+    assert not admit_prefetch or future is not None
     resident = np.zeros(pool_rows, dtype=bool)
     seen = np.zeros_like(resident)
     evicted = np.zeros_like(resident)
@@ -136,6 +140,7 @@ def replay(tape, capacity, pool_rows, policy, prefetch, cut, verify):
     heat = np.zeros(pool_rows, dtype=np.float32)
     bonus = CONFIRMATION_BONUSES.get(policy, 0)
     confirmed = np.zeros_like(resident) if bonus else None
+    next_touch = np.full(pool_rows, NO_NEXT, dtype=np.int32) if future is not None else None
     totals, occupied = Counter(), Counter()
 
     for tick, frame in enumerate(tape):
@@ -178,6 +183,13 @@ def replay(tape, capacity, pool_rows, policy, prefetch, cut, verify):
                 claims[data[found]] |= owner
                 np.maximum.at(rank, data[found], -np.flatnonzero(found))
         resident[demand] = True
+        if next_touch is not None:
+            next_touch[dead] = NO_NEXT
+            touched, following = future[tick]
+            next_touch[touched] = following
+            if admit_prefetch:
+                reusable = prefetched[next_touch[prefetched] - tick <= horizon]
+                resident[reusable] = True
         eligible = np.flatnonzero(resident)
         excess = len(eligible)-capacity
         if excess > 0:
@@ -203,6 +215,10 @@ def replay(tape, capacity, pool_rows, policy, prefetch, cut, verify):
                 order = np.lexsort((eligible, recent, adjustment - age))
             else:
                 order = np.lexsort((eligible, recent))
+            if next_touch is not None:
+                following = next_touch[eligible[order]] - tick
+                priority = np.where(following <= horizon, -following, -horizon - 1)
+                order = order[np.argsort(priority, kind="stable")]
             victims = eligible[order[:excess]]
             resident[victims] = False
             claims[victims] = 0
