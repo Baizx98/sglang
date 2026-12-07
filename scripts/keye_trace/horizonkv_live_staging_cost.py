@@ -83,8 +83,10 @@ def relocation():
             )
 
         move(0)
-        assert torch.equal(target_k[destinations[0]], source_k[sources[0]])
-        assert torch.equal(target_v[destinations[0]], source_v[sources[0]])
+        assert torch.equal(target_k.view(torch.int16)[destinations[0]],
+                           source_k.view(torch.int16)[sources[0]])
+        assert torch.equal(target_v.view(torch.int16)[destinations[0]],
+                           source_v.view(torch.int16)[sources[0]])
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
