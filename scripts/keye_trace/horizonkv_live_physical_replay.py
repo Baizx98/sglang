@@ -139,6 +139,11 @@ def read_tape(probe, frozen, pause_rows=None):
     assert occupied is not None and all(row is None for row in selected+candidates)
     assert totals["turn_commit"] * len(tapes) == totals["physical_batch"]
     assert sum(len(f.owners) for f in tapes[0]) == sum(x["decode_steps"] for x in reqs)
+    if frozen.get("cohort") == "qasper":
+        # A question has no pending continuation. Its completion does not
+        # define the tail of an experiment over independent requests.
+        assert len(last) == len(reqs)
+        occupied = len(tapes[0])
     return allocation, tapes, occupied, totals
 
 
