@@ -24,6 +24,11 @@ CONFIRMATION_BONUSES = {
     for base in ("lru", "pause")
     for bonus in (1, 4, 16)
 }
+HISTORY_TIES = {
+    f"{base}-{signal}{suffix}": signal
+    for base, suffix in (("lru", ""), ("pause", ""), ("pause", "-native"))
+    for signal in ("incumbent", "recent4")
+}
 
 
 def owner_bit(rid):
@@ -140,6 +145,8 @@ def replay(tape, capacity, pool_rows, policy, prefetch, cut, verify, *,
     heat = np.zeros(pool_rows, dtype=np.float32)
     bonus = CONFIRMATION_BONUSES.get(policy, 0)
     confirmed = np.zeros_like(resident) if bonus else None
+    history_tie = HISTORY_TIES.get(policy)
+    preferred = np.zeros_like(resident) if history_tie else None
     next_touch = np.full(pool_rows, NO_NEXT, dtype=np.int32) if future is not None else None
     totals, occupied = Counter(), Counter()
 
@@ -167,6 +174,10 @@ def replay(tape, capacity, pool_rows, policy, prefetch, cut, verify, *,
         seen[moved] = True
         evicted[moved] = False
         prev = last[demand]
+        if history_tie == "incumbent":
+            preferred[demand] = resident[demand]
+        elif history_tie == "recent4":
+            preferred[demand] = (prev >= 0) & (tick - prev <= 4)
         if policy in ("lfu4", "guard4"):
             heat[demand] = 1+heat[demand]*np.exp2((prev-tick)/4)
         last[demand] = tick
@@ -196,12 +207,20 @@ def replay(tape, capacity, pool_rows, policy, prefetch, cut, verify, *,
             recent = last[eligible]
             age = tick-recent
             adjustment = bonus * confirmed[eligible] if confirmed is not None else 0
+            # Only break ties within the newly consumed group. Older rows
+            # still use the unchanged LRU or pause ordering.
+            tie_key = (recent == tick) & preferred[eligible] if preferred is not None else 0
             if policy.startswith("pause"):
                 active = frame.active & ~frame.finished
                 age = np.where(claims[eligible] & active, age, 4*age+3) - adjustment
-                if policy == "pause-native":
+                if policy.endswith("-native"):
                     rank_key = np.where(recent == tick, rank[eligible], 0)
-                    order = np.lexsort((eligible, rank_key, recent, -age))
+                    keys = (eligible, rank_key, tie_key, recent, -age) if history_tie else (
+                        eligible, rank_key, recent, -age
+                    )
+                    order = np.lexsort(keys)
+                elif history_tie:
+                    order = np.lexsort((eligible, tie_key, recent, -age))
                 else:
                     order = np.lexsort((eligible, recent, -age))
             elif policy in ("lfu4", "guard4"):
@@ -213,6 +232,8 @@ def replay(tape, capacity, pool_rows, policy, prefetch, cut, verify, *,
                     order = np.lexsort((eligible, recent, score))
             elif bonus:
                 order = np.lexsort((eligible, recent, adjustment - age))
+            elif history_tie:
+                order = np.lexsort((eligible, tie_key, recent))
             else:
                 order = np.lexsort((eligible, recent))
             if next_touch is not None:
@@ -254,7 +275,8 @@ def main():
     p.add_argument("--pause-reference", type=Path)
     p.add_argument("--jobs", type=int, default=1)
     p.add_argument("--capacities", nargs="*", type=int, default=())
-    p.add_argument("--policies", nargs="+", choices=(*POLICIES, *CONFIRMATION_BONUSES), default=POLICIES)
+    p.add_argument("--policies", nargs="+",
+                   choices=(*POLICIES, *CONFIRMATION_BONUSES, *HISTORY_TIES), default=POLICIES)
     p.add_argument("--prefetch-options", nargs="+", type=int, choices=(0, 512), default=(0, 512))
     cfg = p.parse_args()
     if cfg.jobs < 1:
@@ -307,12 +329,18 @@ def main():
                     bounds[window] = oracle_stats(hits, demand_mask[:hits.size],
                                                   prefetch_mask[:hits.size])
                 for policy in cfg.policies:
-                    # Charge the score buffer for the rank-aware arm.
-                    rank_rows = (4*(budget_rows+4*2048)+row_bytes-1)//row_bytes if policy=="pause-native" else 0
+                    metadata_bytes = 4 * (budget_rows + 4 * 2048) if policy.endswith("-native") else 0
+                    if policy in HISTORY_TIES:
+                        # One tie bit per arena slot plus a physical-ID timestamp
+                        # directory for the variant tracking nonresident rows.
+                        metadata_bytes += (budget_rows + 4 * (2048 + prefetch) + 7) // 8
+                        if HISTORY_TIES[policy] == "recent4":
+                            metadata_bytes += 4 * pool_rows
+                    metadata_rows = (metadata_bytes + row_bytes - 1) // row_bytes
                     verify = prefetch == 512 and budget_rows == budget and (
                         policy == "lru" or (policy == "pause" and pause_rows is not None)
                     )
-                    all_stats, pre_tail = replay(tape, budget_rows-rank_rows, pool_rows,
+                    all_stats, pre_tail = replay(tape, budget_rows-metadata_rows, pool_rows,
                                                  policy,prefetch,occupied,verify)
                     if verify:
                         audit_frames[policy] += len(tape)
@@ -323,7 +351,7 @@ def main():
                         lower = bounds[window]
                         assert stats["demand_rows"]+stats["prefetch_rows"] >= lower["belady_rows"]
                         results.append(dict(layer=layer, steps=steps, window=window, prefetch=prefetch,
-                            capacity=budget_rows, metadata_rows=rank_rows, policy=policy,
+                            capacity=budget_rows, metadata_rows=metadata_rows, policy=policy,
                             **lower, evictions=stats["evictions"],
                             **{k:v for k,v in stats.items() if k!="evictions"}))
         print(f"Replayed physical layer {layer}", flush=True)
