@@ -23,7 +23,33 @@ COHORTS = {
 }
 
 
+def single_turn_waves(source, steps, tail_steps):
+    groups = defaultdict(list)
+    for row in jsonl(source):
+        if (row["dataset"], row["split"]) == ("QASPER", "test"):
+            groups[row["group"]].append(row)
+    assert len(groups) == 6 and all(len(group) == 4 for group in groups.values())
+    ordered = [iter(sorted(rows, key=lambda row: row["rid"])) for _, rows in sorted(groups.items())]
+    schedule = []
+    for wave in range(len(ordered)):
+        requests = []
+        for position in range(4):
+            row = next(ordered[(wave + position) % len(ordered)])
+            owner = 4 * wave + position
+            requests.append(dict(
+                rid=f"{PREFIX}{owner}__0", owner=owner, input_ids=row["input_ids"],
+                prompt_tokens=row["prompt_tokens"], source_rid=row["rid"],
+                decode_steps=steps + (tail_steps if position >= 2 else 0),
+                sha256=row["input_ids_sha256"],
+            ))
+        schedule.append(requests)
+    assert len({r["sha256"] for wave in schedule for r in wave}) == 24
+    return schedule
+
+
 def waves(source, steps, tail_steps, cohort="swe"):
+    if cohort == "qasper":
+        return single_turn_waves(source, steps, tail_steps)
     dataset, schedule_owners = COHORTS[cohort]
     sessions=defaultdict(list)
     for item in jsonl(source):
@@ -250,7 +276,7 @@ def main():
     signal.signal(signal.SIGTERM,interrupted)
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--capture",required=True,type=Path)
-    p.add_argument("--cohort", choices=COHORTS, default="swe")
+    p.add_argument("--cohort", choices=(*COHORTS, "qasper"), default="swe")
     p.add_argument("--out",required=True,type=Path)
     p.add_argument("--port",type=int,default=31414)
     p.add_argument("--capacity",type=int,default=2048)
