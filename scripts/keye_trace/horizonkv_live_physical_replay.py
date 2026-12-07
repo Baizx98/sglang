@@ -63,6 +63,8 @@ class Frame:
     finished: int
     expected: tuple
     pause_expected: tuple | None
+    late_writes: np.ndarray | None = None
+    early_writes: np.ndarray | None = None
 
 
 def read_tape(probe, frozen, pause_rows=None):
@@ -79,6 +81,7 @@ def read_tape(probe, frozen, pause_rows=None):
                 layers = row["layer_count"]
                 tapes = [[] for _ in range(layers)]
                 writes = [[] for _ in tapes]
+                late_writes = [[] for _ in tapes]
                 candidates = [None for _ in tapes]
                 selected = [None for _ in tapes]
                 continue
@@ -96,7 +99,9 @@ def read_tape(probe, frozen, pause_rows=None):
                     frame, demand = selected[layer]
                     assert key(frame) == key(row)
                     assert sum(set(owners)) & ~frame["active_or_ready_mask"] == 0
-                    prepared = np.unique(np.concatenate(writes[layer])) if writes[layer] else EMPTY
+                    early = np.unique(np.concatenate(writes[layer])) if writes[layer] else EMPTY
+                    late = np.unique(np.concatenate(late_writes[layer])) if late_writes[layer] else EMPTY
+                    prepared = np.union1d(early, late) if late.size else early
                     issued = candidates[layer] if candidates[layer] is not None else EMPTY
                     assert (len(issued) > 0) == (layer > 0)
                     pause_expected = None
@@ -108,8 +113,9 @@ def read_tape(probe, frozen, pause_rows=None):
                         pause_expected = paired["prefetch_copies"], paired["miss_copies"]
                     tape.append(Frame(prepared, issued, demand, owners, frame["active_or_ready_mask"],
                                       completed, (frame["prefetch_copies"], frame["miss_copies"]),
-                                      pause_expected))
+                                      pause_expected, late, early))
                     writes[layer].clear()
+                    late_writes[layer].clear()
                     candidates[layer] = selected[layer] = None
                 continue
             layer = row["layer_id"]
@@ -120,7 +126,9 @@ def read_tape(probe, frozen, pause_rows=None):
                     # These were written after issuing asynchronous prefetch.
                     # Every such write must be disjoint from that issued set.
                     assert not np.intersect1d(data, candidates[layer]).size
-                writes[layer].append(data.reshape(-1))
+                    late_writes[layer].append(data.reshape(-1))
+                else:
+                    writes[layer].append(data.reshape(-1))
             elif kind == "physical_prefetch":
                 assert candidates[layer] is None
                 candidates[layer] = unique_rows(data)
