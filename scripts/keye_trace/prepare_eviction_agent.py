@@ -68,13 +68,14 @@ def normalize(message):
     return result
 
 
-def render(tokenizer, messages, turns):
+def render(tokenizer, messages, turns, tools=TOOLS):
     prompt = tokenizer.apply_chat_template(
-        messages, tools=TOOLS, tokenize=False, add_generation_prompt=True
+        messages, tools=tools, tokenize=False, add_generation_prompt=True
     )
     spans = []
-    schema_begin = prompt.index("<tools>\n") + len("<tools>")
-    schema_end = prompt.index("</tools>", schema_begin)
+    if tools:
+        schema_begin = prompt.index("<tools>\n") + len("<tools>")
+        schema_end = prompt.index("</tools>", schema_begin)
     cursor = 0
     for message, origin in zip(messages, turns, strict=True):
         role, content = message["role"], message["content"]
@@ -83,7 +84,7 @@ def render(tokenizer, messages, turns):
             end = begin + len(content)
             spans.append((begin, end, role if role != "tool" else "tool_result", origin))
             cursor = end
-        if role == "system":
+        if role == "system" and tools:
             spans.append((schema_begin, schema_end, "tool_schema", None))
             cursor = schema_end
         for _ in message.get("tool_calls", ()):
@@ -107,7 +108,7 @@ def render(tokenizer, messages, turns):
         begin = segments[-1]["end"] if segments else 0
         end = begin + sum(1 for _ in group)
         segments.append(dict(role=role, source_turn=origin, start=begin, end=end))
-    if not any(segment["role"] == "tool_schema" for segment in segments):
+    if tools and not any(segment["role"] == "tool_schema" for segment in segments):
         raise ValueError("SWE-bench prompt has no labeled tool schema")
     return ids, segments
 
