@@ -1,0 +1,244 @@
+"""Online hit-preserving admission into persistent and shared staging arenas."""
+
+import torch
+import triton
+import triton.language as tl
+
+from .compact_turn_gpu import clear_prefetch, lookup_demand, mark_prefetch
+from .turn_gpu import PinnedPointer, copy_rows, invalidate
+
+
+@triton.jit
+def register_demands(Ids, Map, Last, Missing, Origins, N, Tick,
+                     ROWS: tl.constexpr, MARKER: tl.constexpr, BLOCK: tl.constexpr):
+    lane = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    row = tl.load(Ids + lane, lane < N, -1)
+    valid = (lane < N) & (row >= 0)
+    address = Map + tl.where(valid, row, ROWS)
+    old = tl.atomic_add(address, 0, valid, sem="relaxed")
+    hit = valid & (old >= 0)
+    tl.atomic_xchg(Last + old, Tick, hit, sem="relaxed")
+    missing = valid & (old < 0) & (old > MARKER)
+    observed = tl.atomic_cas(Map + tl.where(missing, row, ROWS),
+                             tl.where(missing, old, 0).to(tl.int32),
+                             (MARKER - lane).to(tl.int32), sem="relaxed")
+    first = missing & (observed == old)
+    tl.store(Missing + lane, tl.where(first, row, -1), lane < N)
+    tl.store(Origins + lane, tl.where(first, old, -1), lane < N)
+
+
+@triton.jit
+def best_rank(Ids, Map, Rank, N, MARKER: tl.constexpr, BLOCK: tl.constexpr):
+    lane = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    row = tl.load(Ids + lane, lane < N, -1)
+    position = tl.load(Map + row, (lane < N) & (row >= 0), 0)
+    rank = (2047 - lane % 2048) // 32
+    tl.atomic_max(Rank + MARKER - position, rank, position <= MARKER, sem="relaxed")
+
+
+@triton.jit
+def admission_keys(Slots, Last, Missing, Rank, Keys, N, Tick,
+                   CAP: tl.constexpr, ROWS: tl.constexpr, RANKED: tl.constexpr,
+                   BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    old = i < CAP
+    new = (i >= CAP) & (i < CAP + N)
+    hit_row = tl.load(Slots + i, old, -1)
+    last = tl.load(Last + i, old & (hit_row >= 0), 0)
+    miss_row = tl.load(Missing + i - CAP, new, -1)
+    rank = tl.load(Rank + i - CAP, new, 0) if RANKED else 0
+    # All current hits stay ahead of misses. All misses stay ahead of old
+    # history. Row ID resolves the remaining ties independently of CAS order.
+    group = tl.where(old, last.to(tl.int64) * 128 + tl.where(last == Tick, 127, 0),
+                     Tick.to(tl.int64) * 128 + rank)
+    row = tl.where(old, hit_row, miss_row)
+    tl.store(Keys + i, tl.where(row >= 0, group * ROWS + row, -1), i < CAP + N)
+
+
+@triton.jit
+def mark_kept(Winners, Keep, CAP: tl.constexpr, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    dest = tl.load(Winners + i, i < CAP, 0)
+    tl.store(Keep + dest, 1, i < CAP)
+
+
+@triton.jit
+def release_slots(Slots, Map, Keep, Free, Count, CAP: tl.constexpr, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    row = tl.load(Slots + i, i < CAP, -1)
+    keep = tl.load(Keep + i, i < CAP, 0) != 0
+    release = (i < CAP) & ((row < 0) | ~keep)
+    tl.store(Map + row, -1, release & (row >= 0))
+    tl.store(Slots + i, -1, release)
+    n = tl.sum(release.to(tl.int32), axis=0)
+    start = tl.atomic_add(Count, n, n != 0, sem="relaxed")
+    index = start + tl.cumsum(release.to(tl.int32), axis=0) - 1
+    tl.store(Free + index, i, release)
+
+
+@triton.jit
+def route_misses(Missing, Origins, N, Tick, Keep, Free, Counters, Map, Slots, Last,
+                 Direct, DirectDst, Bypass, BypassDst, Promote, PromoteDst,
+                 CAP: tl.constexpr, PREF: tl.constexpr, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    row = tl.load(Missing + i, i < N, -1)
+    previous = tl.load(Origins + i, i < N, -1)
+    accepted = (row >= 0) & (tl.load(Keep + CAP + i, i < N, 0) != 0)
+    spill = (row >= 0) & ~accepted & (previous == -1)
+    n = tl.sum(accepted.to(tl.int32), axis=0)
+    m = tl.sum(spill.to(tl.int32), axis=0)
+    base = tl.atomic_add(Counters, n, n != 0, sem="relaxed")
+    scratch_base = tl.atomic_add(Counters + 1, m, m != 0, sem="relaxed")
+    index = base + tl.cumsum(accepted.to(tl.int32), axis=0) - 1
+    scratch = PREF + scratch_base + tl.cumsum(spill.to(tl.int32), axis=0) - 1
+    slot = tl.load(Free + index, accepted, -1)
+    prefetched = previous < -1
+    temporary = tl.where(prefetched, -2 - previous, scratch)
+    visible = tl.where(accepted & ~prefetched, slot, CAP + temporary)
+    tl.store(Map + row, visible, row >= 0)
+    tl.store(Slots + slot, row, accepted)
+    tl.store(Last + slot, Tick, accepted)
+    tl.store(Direct + i, tl.where(accepted & ~prefetched, row, -1), i < N)
+    tl.store(DirectDst + i, slot, i < N)
+    tl.store(Bypass + i, tl.where(spill, row, -1), i < N)
+    tl.store(BypassDst + i, scratch, i < N)
+    tl.store(Promote + i, tl.where(accepted & prefetched, temporary, -1), i < N)
+    tl.store(PromoteDst + i, slot, i < N)
+
+
+@triton.jit
+def publish_admissions(Missing, DirectDst, Map, N, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    row = tl.load(Missing + i, i < N, -1)
+    slot = tl.load(DirectDst + i, i < N, -1)
+    tl.store(Map + row, slot, row >= 0)
+
+
+class SharedLiveCache:
+    """One layer's state with caller-owned scratch shared across serialized layers."""
+
+    def __init__(self, host, capacity, batch, width, scratch, *, ranked):
+        k, v = host
+        if (not 0 < capacity <= batch * 2048 or not 0 < width <= 2048
+                or k.shape != v.shape or k.dtype != v.dtype
+                or not k.is_contiguous() or not v.is_contiguous()):
+            raise ValueError("Invalid host KV or shared-cache dimensions")
+        device = scratch[0].device
+        self.host = PinnedPointer(k), PinnedPointer(v)
+        self.rows = len(k)
+        self.head_width = k[0].numel()
+        self.capacity = capacity
+        self.batch = batch
+        self.prefetch_rows = batch * width
+        self.demand_rows = batch * 2048
+        self.marker = -2 - self.prefetch_rows
+        self.ranked = ranked
+        self.scratch = scratch
+        required = self.prefetch_rows + self.demand_rows - capacity
+        if any(t.shape != (required, *k.shape[1:]) or t.device != device
+               or t.dtype != k.dtype or not t.is_contiguous() for t in scratch):
+            raise ValueError("Scratch must fit prefetch plus one batch of bypass rows")
+        self.resident = tuple(torch.empty((capacity, *k.shape[1:]), device=device, dtype=k.dtype)
+                              for _ in range(2))
+
+        def ints(n):
+            return torch.empty(n, device=device, dtype=torch.int32)
+
+        self.map = ints(self.rows + 1)
+        self.slots, self.last, self.free = (ints(capacity) for _ in range(3))
+        self.missing, self.origins, self.rank, self.selected = (ints(self.demand_rows) for _ in range(4))
+        self.keys = torch.empty(capacity + self.demand_rows, dtype=torch.int64, device=device)
+        self.keep = ints(len(self.keys))
+        self.winner_keys = self.keys.new_empty(capacity)
+        self.winners = self.keys.new_empty(capacity)
+        self.free_count = ints(1)
+        self.counters = ints(2)
+        self.prefetch = tuple(ints(self.prefetch_rows) for _ in range(2))
+        self.direct, self.bypass, self.promote = (
+            tuple(ints(self.demand_rows) for _ in range(2)) for _ in range(3)
+        )
+        self.metadata_bytes = sum(t.nbytes for t in (
+            self.map, self.slots, self.last, self.free, self.missing, self.origins, self.rank,
+            self.selected, self.keys, self.keep, self.winner_keys, self.winners, self.free_count,
+            self.counters, *self.prefetch, *self.direct, *self.bypass, *self.promote,
+        ))
+        self.n = self.pending = 0
+        self.reset()
+
+    def reset(self):
+        if self.n or self.pending:
+            raise RuntimeError("Cannot reset an unfinished shared-cache step")
+        self.map[:-1].fill_(-1)
+        self.map[-1:].fill_(-2147483648)
+        self.slots.fill_(-1)
+        self.tick = 0
+
+    def invalidate(self, rows):
+        if self.n or self.pending:
+            raise RuntimeError("Invalidate KV before issuing prefetch")
+        if rows.numel():
+            invalidate[(triton.cdiv(rows.numel(), 256),)](
+                rows, self.map, self.slots, rows.numel(), 256,
+            )
+
+    def issue(self, ids):
+        count = ids.numel()
+        if self.pending or self.n or count > self.prefetch_rows:
+            raise RuntimeError("Invalid shared-cache prefetch")
+        if count:
+            mark_prefetch[(triton.cdiv(count, 256),)](
+                ids, self.map, *self.prefetch, count, self.rows, 256,
+            )
+            self._copy(self.host, self.scratch, self.prefetch, count)
+        self.pending = count
+
+    def _copy(self, source, dest, plan, size):
+        copy_rows[(triton.cdiv(size, 8),)](*source, *dest, *plan, size, self.head_width, 8)
+
+    def stage(self, ids):
+        if self.n or not 0 < ids.shape[0] <= self.batch or ids.shape[1] != 2048:
+            raise RuntimeError("Invalid shared-cache demand")
+        n = ids.numel()
+        grid = (triton.cdiv(n, 256),)
+        resident_grid = (triton.cdiv(self.capacity, 256),)
+        register_demands[grid](ids, self.map, self.last, self.missing, self.origins,
+                               n, self.tick, self.rows, self.marker, 256)
+        if self.ranked:
+            self.rank.zero_()
+            best_rank[grid](ids, self.map, self.rank, n, self.marker, 256)
+        admission_keys[(triton.cdiv(self.capacity + n, 256),)](
+            self.slots, self.last, self.missing, self.rank, self.keys,
+            n, self.tick, self.capacity, self.rows, self.ranked, 256,
+        )
+        torch.topk(self.keys[:self.capacity + n], self.capacity, sorted=False,
+                   out=(self.winner_keys, self.winners))
+        self.keep.zero_()
+        mark_kept[resident_grid](self.winners, self.keep, self.capacity, 256)
+        self.free_count.zero_()
+        self.counters.zero_()
+        release_slots[resident_grid](
+            self.slots, self.map, self.keep, self.free, self.free_count, self.capacity, 256,
+        )
+        route_misses[grid](
+            self.missing, self.origins, n, self.tick, self.keep, self.free, self.counters,
+            self.map, self.slots, self.last, *self.direct, *self.bypass, *self.promote,
+            self.capacity, self.prefetch_rows, 256,
+        )
+        self._copy(self.host, self.resident, self.direct, n)
+        self._copy(self.host, self.scratch, self.bypass, n)
+        lookup_demand[grid](ids, self.map, self.selected, n, 256)
+        self.n = n
+        return self.selected[:n].view_as(ids)
+
+    def finish(self):
+        n = self.n
+        if not n:
+            raise RuntimeError("No staged shared-cache attention")
+        self._copy(self.scratch, self.resident, self.promote, n)
+        publish_admissions[(triton.cdiv(n, 256),)](self.missing, self.direct[1], self.map, n, 256)
+        if self.pending:
+            clear_prefetch[(triton.cdiv(self.pending, 256),)](
+                self.prefetch[0], self.map, self.pending, self.rows, 256,
+            )
+        self.n = self.pending = 0
+        self.tick += 1
