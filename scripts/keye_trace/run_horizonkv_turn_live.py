@@ -99,6 +99,8 @@ def launch(root, mode, cfg, schedule):
         opts["KEYE_HORIZON_SHARED_SELECTOR"] = cfg.admission_selector
         if cfg.async_prefetch:
             opts["KEYE_HORIZON_SHARED_ASYNC"] = "1"
+        if cfg.packed_rank:
+            opts["KEYE_HORIZON_SHARED_PACKED_RANK"] = "1"
     if cfg.shared_staging:
         opts["KEYE_HORIZON_TURN_COMPACT"] = "1"
     if cfg.dynamic:
@@ -337,6 +339,8 @@ def main():
                    help="Share adjacent-layer prefetch buffers and place true KV misses directly")
     p.add_argument("--ranked-admission", action="store_true",
                    help="Pair incumbent LRU and score-ordered admission with shared KV staging")
+    p.add_argument("--packed-rank", action="store_true",
+                   help="Fold duplicate-rank reduction into the directory update")
     p.add_argument("--async-prefetch", action="store_true",
                    help="Use a separate stream for shared KV prefetch")
     p.add_argument("--admission-selector", choices=("topk", "bucket"), default="topk",
@@ -352,8 +356,8 @@ def main():
     modes = ("lru", "rank") if cfg.ranked_admission else MODES
     if cfg.mode not in (*modes, "both", "audit"):
         p.error(f"--mode must be one of {', '.join((*modes, 'both', 'audit'))}")
-    if not cfg.ranked_admission and (cfg.admission_selector != "topk" or cfg.async_prefetch):
-        p.error("--admission-selector and --async-prefetch require --ranked-admission")
+    if not cfg.ranked_admission and (cfg.admission_selector != "topk" or cfg.async_prefetch or cfg.packed_rank):
+        p.error("Selector, prefetch and rank options require --ranked-admission")
     if cfg.ranked_admission and (
         not cfg.device_cache or cfg.defer_eviction or cfg.shared_staging or not 0 < cfg.capacity <= 2048
     ):
@@ -395,6 +399,8 @@ def main():
         frozen["admission_selector"] = cfg.admission_selector
     if cfg.async_prefetch:
         frozen["async_prefetch"] = True
+    if cfg.packed_rank:
+        frozen["packed_rank"] = True
     frozen_path = cfg.out/"frozen.json"
     if frozen_path.exists():
         previous = json.loads(frozen_path.read_text())
@@ -409,6 +415,8 @@ def main():
             p.error("Existing experiment uses a different admission selector")
         if previous.get("async_prefetch", False) != cfg.async_prefetch:
             p.error("Existing experiment uses a different prefetch stream mode")
+        if previous.get("packed_rank", False) != cfg.packed_rank:
+            p.error("Existing experiment uses a different rank encoding")
         # Startup timeout does not affect requests, runtime or GPU allocation.
         comparable = {k for k in frozen if k != "startup_timeout"}
         if cfg.mode == "audit":

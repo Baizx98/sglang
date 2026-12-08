@@ -108,7 +108,7 @@ def attend(query, resident, slots, workspace, scratch=None):
     )
 
 
-def pair(native, paths, repeats, online, selector, async_prefetch, phase_events):
+def pair(native, paths, repeats, online, selector, async_prefetch, phase_events, packed_rank):
     generator = torch.Generator().manual_seed(SEED)
     plans = [[build_frames(native, p, policy) for p in paths] for policy in POLICIES]
     cpu = [[torch.empty((pool, 4, 128), dtype=torch.bfloat16, pin_memory=True)
@@ -133,7 +133,7 @@ def pair(native, paths, repeats, online, selector, async_prefetch, phase_events)
                 SharedLiveCache(host, CAP, BATCH, PREFETCH_ROWS // BATCH, scratch,
                                 ranked=(mode == POLICIES[1]), selector=selector,
                                 banks=owners, bank=layer % 2 if async_prefetch else 0,
-                                prefetch_stream=stream)
+                                prefetch_stream=stream, packed_rank=packed_rank)
                 for layer, host in enumerate(cpu)
             ])
         layers = [[c.resident for c in group] for group in caches]
@@ -302,6 +302,7 @@ def main():
     ap.add_argument("--online", action="store_true")
     ap.add_argument("--selector", choices=("topk", "bucket"), default="topk")
     ap.add_argument("--async-prefetch", action="store_true")
+    ap.add_argument("--packed-rank", action="store_true")
     ap.add_argument("--phase-events", action="store_true",
                     help="Record CUDA event timestamps in a separate profiled replay")
     cfg = ap.parse_args()
@@ -309,8 +310,8 @@ def main():
         ap.error("--plan-only and --online are mutually exclusive")
     if cfg.selector != "topk" and not cfg.online:
         ap.error("--selector controls only --online")
-    if cfg.phase_events and not cfg.online:
-        ap.error("--phase-events requires --online")
+    if (cfg.phase_events or cfg.packed_rank) and not cfg.online:
+        ap.error("--phase-events and --packed-rank require --online")
     if cfg.async_prefetch and (not cfg.online or len(cfg.layers) < 2):
         ap.error("--async-prefetch requires --online and at least two layers")
     if not cfg.plan_only:
@@ -336,7 +337,7 @@ def main():
         require_exclusive_device()
         print(cohort, cfg.layers, flush=True)
         result, timestamps = pair(native, paths, cfg.repeats, cfg.online, cfg.selector,
-                                  cfg.async_prefetch, cfg.phase_events)
+                                  cfg.async_prefetch, cfg.phase_events, cfg.packed_rank)
         rows.extend(dict(cohort=cohort, **row) for row in result)
         phases.extend(dict(cohort=cohort, layer=cfg.layers[row["layer_slot"]], **row) for row in timestamps)
         require_exclusive_device()
@@ -351,7 +352,7 @@ def main():
         source_commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         gpu_uuid=None if cfg.plan_only else GPU, torch=str(torch.__version__), cuda=torch.version.cuda,
         online=cfg.online, selector=cfg.selector if cfg.online else None,
-        async_prefetch=cfg.async_prefetch, phase_events=cfg.phase_events,
+        async_prefetch=cfg.async_prefetch, phase_events=cfg.phase_events, packed_rank=cfg.packed_rank,
         scope=("online admission and traffic plus attention; next-layer overlap; excludes indexer"
                if cfg.async_prefetch else
                "online admission and traffic plus attention; serial phases; excludes indexer"
