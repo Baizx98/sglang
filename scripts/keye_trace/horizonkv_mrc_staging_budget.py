@@ -2,6 +2,7 @@
 
 import argparse
 from collections import defaultdict
+from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -10,6 +11,8 @@ import numpy as np
 from horizonkv_activation_cache import digest, export, save
 from horizonkv_mrc_replay import compile_native, concatenate, read_shadow
 
+PREFETCH_ROWS = 4 * 512
+
 CAP = 6144
 CURRENT = 8192
 ROW_BYTES = 2048
@@ -17,7 +20,25 @@ CAPACITIES = (*range(CAP, CURRENT + 1, 64), CAP + 10240)
 FIRST = 8
 
 
+@dataclass
+class StagingFrame:
+    # Scratch is [P512 x BATCH, bypass area]. Persistent and scratch
+    # use disjoint virtual ranges in the indices passed to Attention.
+    prefetch: np.ndarray
+    direct_host: np.ndarray
+    direct_dest: np.ndarray
+    scratch_host: np.ndarray
+    promote_src: np.ndarray
+    promote_dest: np.ndarray
+    virtual_slots: np.ndarray
+    counts: tuple
+
+
 def split_counts(tape, capacity, rank_width=None, hit_order=None):
+    yield from split_frames(tape, capacity, rank_width, hit_order)
+
+
+def split_frames(tape, capacity, rank_width=None, hit_order=None, plan=False):
     """Count early relocation and delayed promotion with separate scratch.
 
     With delayed promotion, an unretained hit stays readable in its slot.
@@ -61,14 +82,32 @@ def split_counts(tape, capacity, rank_width=None, hit_order=None):
 
         # Read-side conservation. Each demanded row has exactly one location,
         # including unretained hits which must remain readable until attention.
-        live = (slots[np.isin(slots, demand)], prefetch[np.isin(prefetch, demand)], scratch)
-        np.testing.assert_array_equal(np.sort(np.concatenate(live)), demand)
+        persistent_mask = np.isin(slots, demand)
+        prefetch_mask = np.isin(prefetch, demand)
+        live = (slots[persistent_mask], prefetch[prefetch_mask], scratch)
+        rows = np.concatenate(live)
+        route = np.argsort(rows)
+        np.testing.assert_array_equal(rows[route], demand)
         after = np.concatenate((admitted_prefetch, deferred_host))
-        slots[~np.isin(slots, kept)] = after
+        vacancies = np.flatnonzero(~np.isin(slots, kept))
+        slots[vacancies] = after
         np.testing.assert_array_equal(np.sort(slots), np.sort(kept))
-        yield (len(demand), hit.sum(), len(prefetch), assist.sum(),
-               host_miss.sum(), len(bypass), bypass_hits, len(admitted_prefetch),
-               len(deferred_host), len(scratch))
+        counts = (len(demand), hit.sum(), len(prefetch), assist.sum(),
+                  host_miss.sum(), len(bypass), bypass_hits, len(admitted_prefetch),
+                  len(deferred_host), len(scratch))
+        if plan:
+            assert len(prefetch) <= PREFETCH_ROWS
+            indices = np.concatenate((
+                np.flatnonzero(persistent_mask),
+                capacity + np.flatnonzero(prefetch_mask),
+                capacity + PREFETCH_ROWS + np.arange(len(scratch)),
+            ))
+            promote_src = np.concatenate((np.searchsorted(prefetch, admitted_prefetch),
+                                          PREFETCH_ROWS + np.arange(len(deferred_host))))
+            yield StagingFrame(prefetch, admitted_host[:len(direct)], direct, scratch,
+                               promote_src, vacancies, indices[route], counts)
+        else:
+            yield counts
 
 
 def measure(native, path):
