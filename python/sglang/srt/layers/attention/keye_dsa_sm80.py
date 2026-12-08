@@ -85,6 +85,20 @@ def _load_q(
 
 
 @triton.jit
+def _kv_row(ptr, scratch_ptr, idx, stride, RESIDENT_ROWS: tl.constexpr):
+    # Both areas have the same head/token layout. A resident row stays in
+    # place, and virtual slots above the boundary address shared scratch.
+    offset = idx.to(tl.int64)
+    if RESIDENT_ROWS:
+        return tl.where(
+            idx < RESIDENT_ROWS,
+            ptr + offset * stride,
+            scratch_ptr + (offset - RESIDENT_ROWS) * stride,
+        )
+    return ptr + offset * stride
+
+
+@triton.jit
 def _load_logits(
     q,
     k_ptr,
@@ -110,6 +124,8 @@ def _load_logits(
     BLOCK_D: tl.constexpr,
     ROUND_LOGITS: tl.constexpr,
     IS_BF16: tl.constexpr,
+    scratch_ptr=None,
+    RESIDENT_ROWS: tl.constexpr = 0,
 ):
     NEG: tl.constexpr = -3.4028234663852886e38
     LOG2E: tl.constexpr = 1.4426950408889634
@@ -126,13 +142,12 @@ def _load_logits(
     valid = in_topk & (selected_idx >= 0) & (selected_idx < kv_len)
     safe_idx = tl.maximum(0, tl.minimum(selected_idx, kv_len - 1))
     batch_offset = b.to(tl.int64) * stride_kb
-    token_offset = safe_idx.to(tl.int64) * stride_ks
+    row_ptr = _kv_row(k_ptr, scratch_ptr, safe_idx, stride_ks, RESIDENT_ROWS)
 
     k = tl.load(
-        k_ptr
+        row_ptr[:, None]
         + batch_offset
         + kv_head * stride_kh
-        + token_offset[:, None]
         + offs_d[None, :] * stride_kd,
         mask=valid[:, None] & (offs_d[None, :] < HEAD_DIM),
         other=0.0,
@@ -169,15 +184,16 @@ def _load_v(
     stride_vd,
     HEAD_DIM: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    scratch_ptr=None,
+    RESIDENT_ROWS: tl.constexpr = 0,
 ):
     offs_d = tl.arange(0, BLOCK_D)
     batch_offset = b.to(tl.int64) * stride_vb
-    token_offset = safe_idx.to(tl.int64) * stride_vs
+    row_ptr = _kv_row(v_ptr, scratch_ptr, safe_idx, stride_vs, RESIDENT_ROWS)
     return tl.load(
-        v_ptr
+        row_ptr[:, None]
         + batch_offset
         + kv_head * stride_vh
-        + token_offset[:, None]
         + offs_d[None, :] * stride_vd,
         mask=valid[:, None] & (offs_d[None, :] < HEAD_DIM),
         other=0.0,
@@ -766,6 +782,9 @@ def _dsa_split_online(
     BLOCK_D: tl.constexpr,
     ROUND_LOGITS: tl.constexpr,
     IS_BF16: tl.constexpr,
+    scratch_k=None,
+    scratch_v=None,
+    RESIDENT_ROWS: tl.constexpr = 0,
 ):
     """Compute each split's online-softmax state and numerator in one pass."""
     NEG: tl.constexpr = -3.4028234663852886e38
@@ -819,6 +838,8 @@ def _dsa_split_online(
             BLOCK_D,
             ROUND_LOGITS,
             IS_BF16,
+            scratch_k,
+            RESIDENT_ROWS,
         )
         matrix_valid = head_mask[:, None] & valid[None, :]
         block_m = tl.max(logits, axis=1)
@@ -837,6 +858,8 @@ def _dsa_split_online(
             stride_vd,
             HEAD_DIM,
             BLOCK_D,
+            scratch_v,
+            RESIDENT_ROWS,
         )
         p_low = p.to(tl.bfloat16) if IS_BF16 else p.to(tl.float16)
         acc = acc * alpha[:, None] + tl.dot(p_low, value)
@@ -991,6 +1014,7 @@ def keye_dsa_sparse_attention(
     split_k_threshold: int = 4,
     max_decode_splits: int = 32,
     workspace: Optional[KeyeDSAWorkspace] = None,
+    scratch_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> torch.Tensor:
     if not (q.is_cuda and k.is_cuda and v.is_cuda and topk_indices.is_cuda):
         raise ValueError("q, k, v, and topk_indices must be CUDA tensors")
@@ -1036,6 +1060,23 @@ def keye_dsa_sparse_attention(
     )
 
     use_split_k = q_len <= split_k_threshold and topk_len > block_n
+    resident_rows = 0
+    scratch_k = scratch_v = None
+    if scratch_kv is not None:
+        if not use_split_k or q_len != 1 or k.stride(0) or v.stride(0) or kv_len == 0:
+            raise ValueError("shared scratch requires split-K decode with unbatched resident KV")
+        scratch_k, scratch_v = scratch_kv
+        rows = scratch_k.shape[0]
+        for scratch, resident in zip(scratch_kv, (k, v), strict=True):
+            if (scratch.device != q.device or scratch.dtype != q.dtype
+                    or scratch.shape != (rows, hkv, head_dim) or not scratch.is_contiguous()
+                    or resident.stride()[1:] != (head_dim, hkv * head_dim, 1)):
+                raise ValueError("shared scratch and resident K/V must have matching packed rows")
+        if rows == 0:
+            raise ValueError("shared scratch must have at least one row")
+        resident_rows = kv_len
+        kv_len += rows
+
     if not use_split_k:
         _dsa_fwd[(batch * q_len, hkv)](
             q,
@@ -1094,6 +1135,9 @@ def keye_dsa_sparse_attention(
         topk_len,
         split_size,
         float(sm_scale),
+        scratch_k=scratch_k,
+        scratch_v=scratch_v,
+        RESIDENT_ROWS=resident_rows,
         **common,
         num_warps=4,
         num_stages=2,
@@ -1133,8 +1177,11 @@ def keye_dsa_paged_attention(
     sm_scale: float,
     is_decode: bool,
     workspace: Optional[KeyeDSAWorkspace] = None,
+    scratch_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> torch.Tensor:
-    """Adapt SGLang packed Q and physical KV-pool slots to the DSA kernel."""
+    """Read persistent slots, followed by optional shared scratch slots in decode."""
+    if scratch_kv is not None and not is_decode:
+        raise ValueError("shared KV scratch is only supported in decode")
     q_packed = q.view(-1, num_q_heads, head_dim)
     num_tokens = q_packed.shape[0]
     k_base = k_cache.permute(1, 0, 2).unsqueeze(0)
@@ -1144,6 +1191,9 @@ def keye_dsa_paged_attention(
         q_4d = q_packed.unsqueeze(2)
         k_4d = k_base.expand(num_tokens, -1, -1, -1)
         v_4d = v_base.expand(num_tokens, -1, -1, -1)
+        if scratch_kv is not None:
+            k_4d = k_4d.as_strided(k_4d.shape, (0, *k_4d.stride()[1:]))
+            v_4d = v_4d.as_strided(v_4d.shape, (0, *v_4d.stride()[1:]))
         indices_3d = token_slots.view(num_tokens, 1, -1)
         out = keye_dsa_sparse_attention(
             q_4d,
@@ -1152,6 +1202,7 @@ def keye_dsa_paged_attention(
             indices_3d,
             sm_scale=sm_scale,
             workspace=workspace,
+            scratch_kv=scratch_kv,
         )
         return out.squeeze(2).reshape(num_tokens, num_q_heads * head_dim)
 
