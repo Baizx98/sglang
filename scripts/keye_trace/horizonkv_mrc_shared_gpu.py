@@ -108,7 +108,7 @@ def attend(query, resident, slots, workspace, scratch=None):
     )
 
 
-def pair(native, paths, repeats, online):
+def pair(native, paths, repeats, online, selector):
     generator = torch.Generator().manual_seed(SEED)
     plans = [[build_frames(native, p, policy) for p in paths] for policy in POLICIES]
     cpu = [[torch.empty((pool, 4, 128), dtype=torch.bfloat16, pin_memory=True)
@@ -126,7 +126,7 @@ def pair(native, paths, repeats, online):
     caches = raw = None
     if online:
         caches = [[SharedLiveCache(host, CAP, BATCH, PREFETCH_ROWS // BATCH, scratch,
-                                   ranked=(mode == POLICIES[1])) for host in cpu]
+                                   ranked=(mode == POLICIES[1]), selector=selector) for host in cpu]
                   for mode in POLICIES]
         layers = [[c.resident for c in group] for group in caches]
         raw = []
@@ -241,9 +241,12 @@ def main():
     ap.add_argument("--repeats", type=int, default=11)
     ap.add_argument("--plan-only", action="store_true")
     ap.add_argument("--online", action="store_true")
+    ap.add_argument("--selector", choices=("topk", "bucket"), default="topk")
     cfg = ap.parse_args()
     if cfg.plan_only and cfg.online:
         ap.error("--plan-only and --online are mutually exclusive")
+    if cfg.selector != "topk" and not cfg.online:
+        ap.error("--selector controls only --online")
     if not cfg.plan_only:
         require_exclusive_device()
         device = torch.cuda.get_device_properties(0)
@@ -266,7 +269,7 @@ def main():
             continue
         require_exclusive_device()
         print(cohort, cfg.layers, flush=True)
-        rows.extend(dict(cohort=cohort, **row) for row in pair(native, paths, cfg.repeats, cfg.online))
+        rows.extend(dict(cohort=cohort, **row) for row in pair(native, paths, cfg.repeats, cfg.online, cfg.selector))
         require_exclusive_device()
     export(cfg.out / ("plan.csv" if cfg.plan_only else "gpu-shared.csv"), rows)
     save(cfg.out / "shared.json", dict(
@@ -275,7 +278,7 @@ def main():
         resident_bytes_per_layer=CAP * ROW_BYTES, shared_scratch_bytes=SCRATCH_ROWS * ROW_BYTES,
         source_commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         gpu_uuid=None if cfg.plan_only else GPU, torch=str(torch.__version__), cuda=torch.version.cuda,
-        online=cfg.online,
+        online=cfg.online, selector=cfg.selector if cfg.online else None,
         scope=("online admission and traffic plus attention; serial phases; excludes indexer"
                if cfg.online else "preplanned address traffic and attention; serial phases; excludes indexer"),
     ))

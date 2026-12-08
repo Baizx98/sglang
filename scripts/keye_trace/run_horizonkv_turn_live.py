@@ -96,6 +96,7 @@ def launch(root, mode, cfg, schedule):
         opts["KEYE_HORIZON_PHYSICAL_TRACE"] = "1"
     if cfg.ranked_admission:
         opts["KEYE_HORIZON_SHARED_ADMISSION"] = "rank" if mode == "rank" else "incumbent"
+        opts["KEYE_HORIZON_SHARED_SELECTOR"] = cfg.admission_selector
     if cfg.shared_staging:
         opts["KEYE_HORIZON_TURN_COMPACT"] = "1"
     if cfg.dynamic:
@@ -334,6 +335,8 @@ def main():
                    help="Share adjacent-layer prefetch buffers and place true KV misses directly")
     p.add_argument("--ranked-admission", action="store_true",
                    help="Pair incumbent LRU and score-ordered admission with shared KV staging")
+    p.add_argument("--admission-selector", choices=("topk", "bucket"), default="topk",
+                   help="Deterministic device-side selector for --ranked-admission")
     p.add_argument("--startup-timeout", type=float, default=720,
                    help="Maximum seconds to wait for the model worker")
     p.add_argument("--cpu-offload-gb", type=int, default=28,
@@ -345,6 +348,8 @@ def main():
     modes = ("lru", "rank") if cfg.ranked_admission else MODES
     if cfg.mode not in (*modes, "both", "audit"):
         p.error(f"--mode must be one of {', '.join((*modes, 'both', 'audit'))}")
+    if not cfg.ranked_admission and cfg.admission_selector != "topk":
+        p.error("--admission-selector requires --ranked-admission")
     if cfg.ranked_admission and (
         not cfg.device_cache or cfg.defer_eviction or cfg.shared_staging or not 0 < cfg.capacity <= 2048
     ):
@@ -382,6 +387,8 @@ def main():
         capture_physical=cfg.capture_physical, shared_staging=cfg.shared_staging,
         ranked_admission=cfg.ranked_admission,
         waves=[[{k:v for k,v in r.items() if k!="input_ids"} for r in w] for w in schedule])
+    if cfg.admission_selector != "topk":
+        frozen["admission_selector"] = cfg.admission_selector
     frozen_path = cfg.out/"frozen.json"
     if frozen_path.exists():
         previous = json.loads(frozen_path.read_text())
@@ -392,11 +399,13 @@ def main():
         previous.setdefault("shared_staging", False)
         previous.setdefault("ranked_admission", False)
         previous.setdefault("cohort", "swe")
+        if previous.get("admission_selector", "topk") != cfg.admission_selector:
+            p.error("Existing experiment uses a different admission selector")
         # Startup timeout does not affect requests, runtime or GPU allocation.
         comparable = {k for k in frozen if k != "startup_timeout"}
         if cfg.mode == "audit":
             comparable &= previous.keys()
-        mismatches = sorted(k for k in comparable if previous.get(k) != frozen[k])
+        mismatches = sorted(k for k in comparable if previous.get(k) != frozen.get(k))
         if mismatches:
             p.error(f"Existing experiment uses different settings: {', '.join(mismatches)}")
     else:
