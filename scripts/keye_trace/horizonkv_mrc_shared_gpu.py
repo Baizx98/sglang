@@ -16,6 +16,7 @@ from horizonkv_mrc_rank_hysteresis import counter
 from horizonkv_mrc_replay import compile_native, read_shadow
 from horizonkv_mrc_staging_budget import CAP, FIRST, PREFETCH_ROWS, split_frames
 from sglang.srt.layers.attention.keye_dsa_sm80 import KeyeDSAWorkspace, keye_dsa_paged_attention
+from sglang.srt.layers.attention.keye_topk.shared_turn_gpu import SharedLiveCache
 from sglang.srt.layers.attention.keye_topk.turn_gpu import PinnedPointer, copy_rows
 
 POLICIES = ("incumbent", "incumbent-rank-bin32")
@@ -107,7 +108,7 @@ def attend(query, resident, slots, workspace, scratch=None):
     )
 
 
-def pair(native, paths, repeats):
+def pair(native, paths, repeats, online):
     generator = torch.Generator().manual_seed(SEED)
     plans = [[build_frames(native, p, policy) for p in paths] for policy in POLICIES]
     cpu = [[torch.empty((pool, 4, 128), dtype=torch.bfloat16, pin_memory=True)
@@ -119,9 +120,22 @@ def pair(native, paths, repeats):
         return tuple(torch.empty((rows, 4, 128), dtype=torch.bfloat16, device="cuda") for _ in range(2))
 
     scratch = arena(SCRATCH_ROWS)
-    layers = [arena(CAP) for _ in paths]
     work = KeyeDSAWorkspace()
-    inputs = [[list(map(to_cuda, frames)) for frames, _, _ in group] for group in plans]
+    inputs = [[frames if online else list(map(to_cuda, frames)) for frames, _, _ in group]
+              for group in plans]
+    caches = raw = None
+    if online:
+        caches = [[SharedLiveCache(host, CAP, BATCH, PREFETCH_ROWS // BATCH, scratch,
+                                   ranked=(mode == POLICIES[1])) for host in cpu]
+                  for mode in POLICIES]
+        layers = [[c.resident for c in group] for group in caches]
+        raw = []
+        for path in paths:
+            with np.load(path, allow_pickle=False) as tape:
+                raw.append(list(zip(*(torch.as_tensor(tape[n], dtype=torch.int32, device="cuda")
+                                      for n in ("writes", "prefetch", "demands")), strict=True)))
+    else:
+        layers = [[arena(CAP) for _ in paths] for _ in POLICIES]
 
     steps_per_layer = len(inputs[0][0])
 
@@ -129,19 +143,35 @@ def pair(native, paths, repeats):
         # Reuse exactly one scratch arena across both layers. Promotion runs
         # after that layer's read and before any later overwrite of scratch.
         outputs = []
+        if online and begin == 0:
+            for cache in caches[policy]:
+                cache.reset()
         for tick in range(begin, end):
             for layer, frames in enumerate(inputs[policy]):
                 step = frames[tick]
-                kv = layers[layer]
-                copy(hosts[layer], scratch, step.prefetch)
-                copy(hosts[layer], kv, step.direct)
-                copy(hosts[layer], scratch, step.bypass)
-                out = attend(query, kv, step.slots, work, scratch)
+                kv = layers[policy][layer]
+                if online:
+                    cache = caches[policy][layer]
+                    writes, predicted, demand = raw[layer][tick]
+                    cache.invalidate(writes)
+                    cache.issue(predicted)
+                    slots = cache.stage(demand)
+                    if verify:
+                        assert int((cache.prefetch[0][:predicted.numel()] >= 0).sum()) == step.counts[2]
+                        assert sum(int((buf[0][:demand.numel()] >= 0).sum())
+                                   for buf in (cache.direct, cache.bypass)) == step.counts[4]
+                        assert int((cache.promote[0][:demand.numel()] >= 0).sum()) == step.counts[7]
+                else:
+                    copy(hosts[layer], scratch, step.prefetch)
+                    copy(hosts[layer], kv, step.direct)
+                    copy(hosts[layer], scratch, step.bypass)
+                    slots = step.slots
+                out = attend(query, kv, slots, work, scratch)
                 if verify:
                     original = plans[policy][layer][2][tick].ravel()
                     valid = original >= 0
                     logical = original[valid]
-                    virtual = plans[policy][layer][0][tick].slots.ravel()[valid]
+                    virtual = slots.cpu().numpy().ravel()[valid]
                     for host, first, second in zip(cpu[layer], kv, scratch, strict=True):
                         actual = torch.cat((first, second))[virtual].cpu()
                         assert torch.equal(actual.view(torch.int16), host[logical].view(torch.int16))
@@ -153,7 +183,10 @@ def pair(native, paths, repeats):
                         check = attend(query, dense, torch.as_tensor(contiguous, device="cuda"), work)
                         torch.testing.assert_close(out, check, rtol=0, atol=0)
                     outputs.append(out.clone())
-                copy(scratch, kv, step.promote)
+                if online:
+                    cache.finish()
+                else:
+                    copy(scratch, kv, step.promote)
         return outputs
 
     torch.cuda.synchronize()
@@ -194,7 +227,8 @@ def pair(native, paths, repeats):
         for row in measurements:
             if row["policy"] == POLICIES[arm]:
                 row.update(prefetch_rows=int(steady[2]), demand_rows=int(steady[4]),
-                           d2d_rows=int(steady[7] + steady[8]))
+                           d2d_rows=int(steady[7] + steady[8]),
+                           policy_metadata_bytes=sum(c.metadata_bytes for c in caches[arm]) if online else 0)
     return measurements
 
 
@@ -206,7 +240,10 @@ def main():
     ap.add_argument("--layers", type=int, nargs="+", default=[12, 36])
     ap.add_argument("--repeats", type=int, default=11)
     ap.add_argument("--plan-only", action="store_true")
+    ap.add_argument("--online", action="store_true")
     cfg = ap.parse_args()
+    if cfg.plan_only and cfg.online:
+        ap.error("--plan-only and --online are mutually exclusive")
     if not cfg.plan_only:
         require_exclusive_device()
         device = torch.cuda.get_device_properties(0)
@@ -229,7 +266,7 @@ def main():
             continue
         require_exclusive_device()
         print(cohort, cfg.layers, flush=True)
-        rows.extend(dict(cohort=cohort, **row) for row in pair(native, paths, cfg.repeats))
+        rows.extend(dict(cohort=cohort, **row) for row in pair(native, paths, cfg.repeats, cfg.online))
         require_exclusive_device()
     export(cfg.out / ("plan.csv" if cfg.plan_only else "gpu-shared.csv"), rows)
     save(cfg.out / "shared.json", dict(
@@ -238,7 +275,9 @@ def main():
         resident_bytes_per_layer=CAP * ROW_BYTES, shared_scratch_bytes=SCRATCH_ROWS * ROW_BYTES,
         source_commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         gpu_uuid=None if cfg.plan_only else GPU, torch=str(torch.__version__), cuda=torch.version.cuda,
-        scope="preplanned address traffic and attention; serial phases; excludes online ranking and indexer",
+        online=cfg.online,
+        scope=("online admission and traffic plus attention; serial phases; excludes indexer"
+               if cfg.online else "preplanned address traffic and attention; serial phases; excludes indexer"),
     ))
 
 
