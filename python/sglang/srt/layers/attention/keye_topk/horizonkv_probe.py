@@ -295,11 +295,12 @@ class HostLayer:
             if ranked_staging is not None:
                 from .shared_turn_gpu import SharedLiveCache
 
-                scratch, banks, bank, ranked = ranked_staging
+                scratch, banks, bank, ranked, prefetch_stream = ranked_staging
                 self.shared_cache = self.gpu = SharedLiveCache(
                     (self.k, self.v), capacity, batch, prefetch_width, scratch,
                     ranked=ranked, banks=banks, bank=bank,
                     selector=os.getenv("KEYE_HORIZON_SHARED_SELECTOR", "topk"),
+                    prefetch_stream=prefetch_stream,
                 )
             elif shared_staging is not None:
                 from .compact_turn_gpu import CompactLiveCache
@@ -629,7 +630,7 @@ class HostStore:
             raise ValueError("The live GPU cache is separate from the eviction study")
         shared = os.getenv("KEYE_HORIZON_TURN_COMPACT") == "1"
         banks = None
-        scratch = owners = None
+        scratch = owners = ranked_prefetch_stream = None
         gross_rows = None
         if ranked_staging is not None:
             if (ranked_staging not in {"incumbent", "rank"} or shared or deferred or ab
@@ -643,6 +644,8 @@ class HostStore:
             if not 0 < capacity <= batch * 2048:
                 raise ValueError("Shared admission persistent capacity exceeds the configured batch Top-k")
             owners = [None, None]
+            if os.getenv("KEYE_HORIZON_SHARED_ASYNC") == "1":
+                ranked_prefetch_stream = torch.cuda.Stream(device=pool.device)
             scratch_rows = batch * (2 * self.prefetch_width + 2048) - capacity
             scratch = tuple(torch.empty((scratch_rows, pool.head_num, pool.head_dim),
                                         device=pool.device, dtype=pool.dtype) for _ in range(2))
@@ -670,14 +673,14 @@ class HostStore:
                 self.prefetch_width,
                 shared_staging=banks[index % 2] if banks is not None else None,
                 gross_rows=gross_rows,
-                ranked_staging=((scratch, owners, index % 2, ranked_staging == "rank")
-                                if scratch is not None else None),
+                ranked_staging=((scratch, owners, index % 2, ranked_staging == "rank",
+                                 ranked_prefetch_stream) if scratch is not None else None),
             )
             for index in range(pool.layer_num)
         ]
         self.start_layer = pool.start_layer
         self.device = pool.device
-        if self.prefetch_width:
+        if self.prefetch_width and scratch is None:
             if ab:
                 raise ValueError("Canonical prefetch uses the shared HostLayer cache")
             self.prefetch_stream = torch.cuda.Stream(device=self.device)

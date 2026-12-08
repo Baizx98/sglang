@@ -2,6 +2,7 @@
 
 import argparse
 import os
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -69,7 +70,7 @@ def run(device, selector):
             previous = expected
 
 
-def check_interleaved_layers(device, selector):
+def check_interleaved_layers(device, selector, prefetch_stream=None):
     capacity, topk, width = 2, 2048, 4
     payload = torch.arange(32, dtype=torch.float32).view(-1, 1, 1)
     scratch = tuple(torch.empty((2 * width + topk - capacity, 1, 1), device=device)
@@ -82,6 +83,7 @@ def check_interleaved_layers(device, selector):
             host = tuple(x.pin_memory() for x in host)
         caches.append(shared_turn_gpu.SharedLiveCache(
             host, capacity, 1, width, scratch, ranked=True, banks=owners, bank=layer % 2, selector=selector,
+            prefetch_stream=prefetch_stream,
         ))
         hosts.append(host)
 
@@ -120,6 +122,53 @@ def check_interleaved_layers(device, selector):
             # Overwrite one bank while the other layer still owns its data.
             caches[2].issue(predicted)
     assert owners == [None, None]
+
+
+def check_prefetch_dependencies(selector):
+    # Model a transfer that stays pending until a consumer waits on its
+    # completion event. Copies run through the same Triton interpreter.
+    pending, completed = [], []
+    active = False
+    original_copy = shared_turn_gpu.SharedLiveCache._copy
+
+    class Transfer:
+        def wait_stream(self, compute):
+            assert compute is main
+
+    class Main:
+        def wait_event(self, event):
+            for op in pending[len(completed):event.end]:
+                op()
+                completed.append(op)
+
+    class Event:
+        def record(self, stream):
+            assert stream is transfer
+            self.end = len(pending)
+
+    @contextmanager
+    def stream_context(stream):
+        assert stream is transfer
+        nonlocal active
+        active = True
+        try:
+            yield
+        finally:
+            active = False
+
+    def deferred_copy(cache, *args):
+        if active:
+            pending.append(lambda: original_copy(cache, *args))
+        else:
+            original_copy(cache, *args)
+
+    main, transfer = Main(), Transfer()
+    with (patch.object(torch.cuda, "current_stream", lambda **_: main),
+          patch.object(torch.cuda, "Event", Event),
+          patch.object(torch.cuda, "stream", stream_context),
+          patch.object(shared_turn_gpu.SharedLiveCache, "_copy", deferred_copy)):
+        check_interleaved_layers("cpu", selector, transfer)
+    assert len(pending) == len(completed) == 3
 
 
 def check_stale_cutoff(device, selector):
@@ -242,6 +291,8 @@ if __name__ == "__main__":
     parser.add_argument("--tape", type=Path)
     parser.add_argument("--steps", type=int, default=4)
     parser.add_argument("--selector", choices=("topk", "bucket"), default="topk")
+    parser.add_argument("--async-prefetch", action="store_true",
+                        help="Also probe a separate prefetch stream")
     cfg = parser.parse_args()
     if cfg.steps < 1:
         parser.error("--steps must be positive")
@@ -252,6 +303,11 @@ if __name__ == "__main__":
         else:
             run(device, cfg.selector)
             check_interleaved_layers(device, cfg.selector)
+            if cfg.async_prefetch:
+                if device == "cpu":
+                    check_prefetch_dependencies(cfg.selector)
+                else:
+                    check_interleaved_layers(device, cfg.selector, torch.cuda.Stream())
             check_stale_cutoff(device, cfg.selector)
             if cfg.selector == "bucket":
                 check_bucket_random(device)

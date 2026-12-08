@@ -120,7 +120,7 @@ class SharedLiveCache:
     """One layer's state with caller-owned scratch shared across serialized layers."""
 
     def __init__(self, host, capacity, batch, width, scratch, *, ranked, banks=None, bank=0,
-                 selector="topk"):
+                 selector="topk", prefetch_stream=None):
         k, v = host
         if (not 0 < capacity <= batch * 2048 or not 0 < width <= 2048
                 or k.shape != v.shape or k.dtype != v.dtype
@@ -136,6 +136,10 @@ class SharedLiveCache:
         self.demand_rows = batch * 2048
         self.marker = -2 - self.prefetch_rows
         self.ranked = ranked
+        self.prefetch_stream = prefetch_stream
+        self.prefetch_done = torch.cuda.Event() if prefetch_stream is not None else None
+        self.prefetch_joined = False
+        self.phase_events = None
         self.scratch = scratch
         self.banks = [None] if banks is None else banks
         if not 0 <= bank < len(self.banks):
@@ -192,12 +196,18 @@ class SharedLiveCache:
         self.slots.fill_(-1)
         self.tick = 0
 
+    def _join_prefetch(self):
+        if self.pending and self.prefetch_done is not None and not self.prefetch_joined:
+            torch.cuda.current_stream(device=self.scratch[0].device).wait_event(self.prefetch_done)
+            self.prefetch_joined = True
+
     def invalidate(self, rows):
-        # Issued copies run on this same stream. Invalidating after issue
-        # removes an obsolete prefetch mapping before a new host version.
         if self.n:
             raise RuntimeError("Cannot replace KV while attention is reading it")
         if rows.numel():
+            # HostLayer writes the CPU payload only after synchronizing its
+            # D2H on the current stream. Order that write after any UVA read.
+            self._join_prefetch()
             invalidate[(triton.cdiv(rows.numel(), 256),)](
                 rows, self.map, self.slots, rows.numel(), 256,
             )
@@ -213,8 +223,23 @@ class SharedLiveCache:
             mark_prefetch[(triton.cdiv(count, 256),)](
                 ids, self.map, *self.prefetch, count, self.rows, 256,
             )
-            self._copy(self.host, self.prefetch_bank, self.prefetch, count)
+            if self.prefetch_stream is None:
+                self._copy_prefetch(count)
+            else:
+                dependency = torch.cuda.current_stream(device=self.scratch[0].device)
+                self.prefetch_stream.wait_stream(dependency)
+                with torch.cuda.stream(self.prefetch_stream):
+                    self._copy_prefetch(count)
+                    self.prefetch_done.record(self.prefetch_stream)
+        self.prefetch_joined = False
         self.pending = count
+
+    def _copy_prefetch(self, size):
+        if self.phase_events is not None:
+            self.phase_events["prefetch_begin"].record()
+        self._copy(self.host, self.prefetch_bank, self.prefetch, size)
+        if self.phase_events is not None:
+            self.phase_events["prefetch_end"].record()
 
     def _copy(self, source, dest, plan, size):
         copy_rows[(triton.cdiv(size, 8),)](*source, *dest, *plan, size, self.head_width, 8)
@@ -227,15 +252,17 @@ class SharedLiveCache:
         resident_grid = (triton.cdiv(self.capacity, 256),)
         register_demands[grid](ids, self.map, self.last, self.missing, self.origins,
                                n, self.tick, self.rows, self.marker, 256)
-        if self.ranked:
+        # When the entire batch fits, rank cannot change the selected set.
+        use_rank = self.ranked and n > self.capacity
+        if use_rank:
             self.rank.zero_()
             best_rank[grid](ids, self.map, self.rank, n, self.marker, 256)
         if self.selector is not None:
-            self.selector.select(self, n)
+            self.selector.select(self, n, ranked=use_rank)
         else:
             admission_keys[(triton.cdiv(self.capacity + n, 256),)](
                 self.slots, self.last, self.missing, self.rank, self.keys,
-                n, self.tick, self.capacity, self.rows, self.ranked, 256,
+                n, self.tick, self.capacity, self.rows, use_rank, 256,
             )
             torch.topk(self.keys[:self.capacity + n], self.capacity, sorted=False,
                        out=(self.winner_keys, self.winners))
@@ -253,6 +280,11 @@ class SharedLiveCache:
         )
         self._copy(self.host, self.resident, self.direct, n)
         self._copy(self.host, self.scratch, self.bypass, n)
+        if self.phase_events is not None:
+            self.phase_events["join_begin"].record()
+        self._join_prefetch()
+        if self.phase_events is not None:
+            self.phase_events["join_end"].record()
         lookup_demand[grid](ids, self.map, self.selected, n, 256)
         self.n = n
         return self.selected[:n].view_as(ids)

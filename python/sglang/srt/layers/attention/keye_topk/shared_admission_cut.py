@@ -123,11 +123,12 @@ class BucketSelector:
             self.groups, self.counts, self.row_counts, self.cut, self.quota, self.unused, self.key,
         ))
 
-    def select(self, cache, n):
+    def select(self, cache, n, *, ranked=None):
         cap = cache.capacity
         grid = (triton.cdiv(cap + n, 256),)
         priority_hist[grid](cache.slots, cache.last, cache.missing, cache.rank,
-                            self.groups, self.counts, n, cache.tick, cap, cache.ranked,
+                            self.groups, self.counts, n, cache.tick, cap,
+                            cache.ranked if ranked is None else ranked,
                             self.BINS, 256)
         group_cut[(1,)](self.counts, self.cut, self.quota, self.unused, cap, self.BINS)
         tie_hist[grid](cache.slots, cache.missing, self.groups, self.cut, self.row_counts,
