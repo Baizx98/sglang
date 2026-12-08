@@ -68,6 +68,59 @@ def run(device):
             previous = expected
 
 
+def check_interleaved_layers(device):
+    capacity, topk, width = 2, 2048, 4
+    payload = torch.arange(32, dtype=torch.float32).view(-1, 1, 1)
+    scratch = tuple(torch.empty((2 * width + topk - capacity, 1, 1), device=device)
+                    for _ in range(2))
+    owners = [None, None]
+    caches, hosts = [], []
+    for layer in range(3):
+        host = (payload + 1024 * layer, payload + 1024 * layer + 64)
+        if device == "cuda":
+            host = tuple(x.pin_memory() for x in host)
+        caches.append(shared_turn_gpu.SharedLiveCache(
+            host, capacity, 1, width, scratch, ranked=True, banks=owners, bank=layer % 2,
+        ))
+        hosts.append(host)
+
+    predicted = torch.tensor([1, 2, 3, 4], dtype=torch.int32, device=device)
+    caches[0].issue(predicted)
+    caches[1].issue(predicted)
+    try:
+        caches[2].issue(predicted)
+    except RuntimeError as error:
+        assert "still owned" in str(error)
+    else:
+        raise AssertionError("Outstanding prefetch was overwritten")
+
+    # The live HostLayer invalidates the mapping, then synchronizes its
+    # writeback after any copies already issued on the current stream.
+    current = torch.tensor([2], dtype=torch.int32, device=device)
+    caches[1].invalidate(current)
+    for host in hosts[1]:
+        host[current.cpu().long()] = -7
+
+    demand = torch.full((1, topk), -1, dtype=torch.int32, device=device)
+    demand[0, :5] = torch.tensor([1, 2, 3, 4, 9], dtype=torch.int32, device=device)
+    for layer, cache in enumerate(caches):
+        valid = demand >= 0
+        positions = cache.stage(demand)[valid]
+        selected = demand[valid].cpu()
+        for expected, persistent, staged in zip(hosts[layer], cache.resident, scratch, strict=True):
+            values = torch.cat((persistent, staged))[positions].cpu()
+            torch.testing.assert_close(values, expected[selected], rtol=0, atol=0)
+        if layer == 1:
+            assert any(2 in plan[0].tolist() for plan in (cache.direct, cache.bypass)), (
+                "Current version must reload from host"
+            )
+        cache.finish()
+        if layer == 0:
+            # Overwrite one bank while the other layer still owns its data.
+            caches[2].issue(predicted)
+    assert owners == [None, None]
+
+
 def replay_tape(device, path, steps):
     from horizonkv_mrc_rank_hysteresis import counter
     from horizonkv_mrc_replay import compile_native, read_shadow
@@ -120,6 +173,7 @@ if __name__ == "__main__":
             replay_tape(device, cfg.tape, cfg.steps)
         else:
             run(device)
+            check_interleaved_layers(device)
 
     if os.getenv("TRITON_INTERPRET") == "1":
         torch.set_num_threads(1)

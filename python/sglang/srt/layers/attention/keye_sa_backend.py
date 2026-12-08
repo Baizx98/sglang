@@ -833,10 +833,12 @@ class KeyeSparseAttnBackend(AttentionBackend):
 
         if self.use_sm80_dsa:
             capacity_slots = token_slots
+            shared_cache = None
             if hasattr(pool, "horizon_store"):
                 layer_offset = layer.layer_id - pool.start_layer
                 host = pool.horizon_store.layers[layer_offset]
                 if host.gpu is not None:
+                    shared_cache = host.shared_cache
                     k_cache, v_cache, token_slots = host.stage_gpu(
                         token_slots,forward_batch,layer.layer_id,topk_indices
                     )
@@ -867,7 +869,11 @@ class KeyeSparseAttnBackend(AttentionBackend):
                     sm_scale=layer.scaling,
                     is_decode=True,
                     workspace=self.sm80_workspace,
+                    scratch_kv=None if shared_cache is None else shared_cache.scratch,
                 )
+            if shared_cache is not None:
+                with span(forward_batch, layer.layer_id, "kv_shared_admission_commit"):
+                    shared_cache.finish()
             if os.getenv("KEYE_LAYER_REPLAY_DIR"):
                 from sglang.srt.layers.attention.keye_topk.layer_replay_capture import attention_output
                 attention_output(layer.layer_id, q, topk_indices, token_slots,

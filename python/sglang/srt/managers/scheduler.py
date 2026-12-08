@@ -1040,10 +1040,17 @@ class Scheduler(
         self.forward_ct = 0
         self.keye_turn_schedule = None
         self.keye_turn_store = None
+        shared_admission = os.getenv("KEYE_HORIZON_SHARED_ADMISSION") is not None
+        if shared_admission:
+            if (not self.server_args.disable_overlap_schedule or not self.server_args.disable_cuda_graph
+                    or self.pp_size != 1 or self.tp_size != 1 or not self.spec_algorithm.is_none()):
+                raise ValueError("Shared Keye admission requires eager, synchronous single-device decoding")
         if os.getenv("KEYE_HORIZON_TURN_DEFER_COMMIT") == "1":
             if (not self.server_args.disable_overlap_schedule or self.pp_size != 1
                     or self.tp_size != 1 or not self.spec_algorithm.is_none()):
                 raise ValueError("Deferred Keye turn eviction requires synchronous single-device decoding")
+            self.keye_turn_store = self.token_to_kv_pool_allocator.get_kvcache().horizon_store
+        if shared_admission and os.getenv("KEYE_HORIZON_PHYSICAL_TRACE") == "1":
             self.keye_turn_store = self.token_to_kv_pool_allocator.get_kvcache().horizon_store
         if turn_schedule := os.getenv("KEYE_HORIZON_TURN_SCHEDULE"):
             from sglang.srt.layers.attention.keye_topk.turn_schedule import TurnSchedule

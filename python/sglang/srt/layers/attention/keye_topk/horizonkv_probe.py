@@ -273,7 +273,7 @@ class TurnResidency:
 
 class HostLayer:
     def __init__(self, size, heads, dim, dtype, device, capacity, prefetch_width=0, *,
-                 shared_staging=None, gross_rows=None):
+                 shared_staging=None, gross_rows=None, ranked_staging=None):
         self.k = torch.zeros((size, heads, dim), dtype=dtype, pin_memory=True)
         self.v = torch.zeros_like(self.k, pin_memory=True)
         self.device = device
@@ -285,13 +285,22 @@ class HostLayer:
         if mode not in {None, "lru", "pause"} or (mode and not capacity):
             raise ValueError("Live turn policy needs a positive HostLayer cache and lru or pause")
         self.gpu = None
+        self.shared_cache = None
         self.gpu_prefetch_fingerprint = None
         if os.getenv("KEYE_HORIZON_TURN_GPU") == "1":
             if not mode:
                 raise ValueError("GPU turn storage requires an explicit turn policy")
             batch = int(os.getenv("KEYE_HORIZON_TURN_BATCH", "4"))
             ticks = int(os.getenv("KEYE_HORIZON_TURN_TICKS", "192"))
-            if shared_staging is not None:
+            if ranked_staging is not None:
+                from .shared_turn_gpu import SharedLiveCache
+
+                scratch, banks, bank, ranked = ranked_staging
+                self.shared_cache = self.gpu = SharedLiveCache(
+                    (self.k, self.v), capacity, batch, prefetch_width, scratch,
+                    ranked=ranked, banks=banks, bank=bank,
+                )
+            elif shared_staging is not None:
                 from .compact_turn_gpu import CompactLiveCache
 
                 self.gpu = CompactLiveCache(self.k, self.v, gross_rows, batch, prefetch_width,
@@ -304,7 +313,8 @@ class HostLayer:
                     defer_commit=os.getenv("KEYE_HORIZON_TURN_DEFER_COMMIT") == "1",
                 )
             self.capacity = self.gpu.capacity
-            self.hot_k,self.hot_v = self.gpu.k,self.gpu.v
+            self.hot_k, self.hot_v = (self.shared_cache.resident if self.shared_cache is not None
+                                      else (self.gpu.k, self.gpu.v))
             self.turn_residency = None
         else:
             self.hot_k = torch.empty((capacity, heads, dim), dtype=dtype, device=device)
@@ -347,7 +357,19 @@ class HostLayer:
         metadata = batch_metadata(
             batch,os.getenv("KEYE_HORIZON_SELECTION_PREFIX","selection__")
         ) if os.getenv("KEYE_HORIZON_PROBE_DIR") else None
-        k,v,selected,counts = self.gpu.stage(slots.contiguous(),*tag,metadata is not None)
+        promotion = {}
+        if self.shared_cache is not None:
+            cache = self.shared_cache
+            selected = cache.stage(slots.contiguous())
+            k, v = cache.resident
+            counts = None if metadata is None else (
+                sum(int((plan[0][:cache.n] >= 0).sum()) for plan in (cache.direct, cache.bypass)),
+                int((cache.prefetch[0][:cache.pending] >= 0).sum()),
+            )
+            if metadata is not None:
+                promotion = {"promotion_copies": int((cache.promote[0][:cache.n] >= 0).sum())}
+        else:
+            k, v, selected, counts = self.gpu.stage(slots.contiguous(), *tag, metadata is not None)
         if metadata is not None:
             physical_slots = slots.cpu()
             logical_slots = logical_indices.cpu()
@@ -360,7 +382,7 @@ class HostLayer:
                       prefetch_candidates=self.gpu_prefetch_fingerprint,staged_rows=slots.numel(),
                       main_row_bytes=self.k[0].numel()*self.k.element_size()*2,
                       topk_by_request={rid:hashlib.sha256(ids.contiguous().numpy().tobytes()).hexdigest()
-                         for rid,ids in zip(metadata["request_ids"],logical_slots,strict=True)},**trace))
+                         for rid,ids in zip(metadata["request_ids"],logical_slots,strict=True)},**trace,**promotion))
         self.gpu_prefetch_fingerprint = None
         return k,v,selected
 
@@ -588,9 +610,12 @@ class HostStore:
             raise ValueError("LRU cache token budget must be positive")
         ab = bool(os.getenv("KEYE_EVICTION_AB_DIR"))
         deferred = os.getenv("KEYE_HORIZON_TURN_DEFER_COMMIT") == "1"
+        ranked_staging = os.getenv("KEYE_HORIZON_SHARED_ADMISSION")
         self.trace_physical = os.getenv("KEYE_HORIZON_PHYSICAL_TRACE") == "1"
-        if self.trace_physical and (not deferred or not os.getenv("KEYE_HORIZON_PROBE_DIR")):
-            raise ValueError("Physical replay capture requires the deferred and probed GPU cache")
+        if self.trace_physical and (
+            (not deferred and ranked_staging is None) or not os.getenv("KEYE_HORIZON_PROBE_DIR")
+        ):
+            raise ValueError("Physical replay capture requires the probed deferred or shared GPU cache")
         if deferred and os.getenv("KEYE_HORIZON_TURN_GPU") != "1":
             raise ValueError("Deferred turn eviction requires the GPU turn cache")
         max_requests = int(os.getenv("KEYE_EVICTION_AB_MAX_REQUESTS", "1")) if ab else 1
@@ -603,7 +628,23 @@ class HostStore:
             raise ValueError("The live GPU cache is separate from the eviction study")
         shared = os.getenv("KEYE_HORIZON_TURN_COMPACT") == "1"
         banks = None
+        scratch = owners = None
         gross_rows = None
+        if ranked_staging is not None:
+            if (ranked_staging not in {"incumbent", "rank"} or shared or deferred or ab
+                    or mode != "lru" or os.getenv("KEYE_HORIZON_TURN_GPU") != "1"
+                    or os.getenv("KEYE_HORIZON_TURN_POLICY") != "lru"
+                    or os.getenv("KEYE_SM80_DSA") != "1" or os.getenv("KEYE_SM80_EXACT_TOPK") != "1"
+                    or os.getenv("KEYE_LAYER_REPLAY_DIR") or os.getenv("KEYE_RESCORE_ATTN_SHADOW_DIR")
+                    or not 0 < self.prefetch_width <= 2048):
+                raise ValueError("Shared admission needs exact Keye host decode and canonical prefetch")
+            batch = int(os.getenv("KEYE_HORIZON_TURN_BATCH", "4"))
+            if not 0 < capacity <= batch * 2048:
+                raise ValueError("Shared admission persistent capacity exceeds the configured batch Top-k")
+            owners = [None, None]
+            scratch_rows = batch * (2 * self.prefetch_width + 2048) - capacity
+            scratch = tuple(torch.empty((scratch_rows, pool.head_num, pool.head_dim),
+                                        device=pool.device, dtype=pool.dtype) for _ in range(2))
         if shared:
             if not deferred or ab or not self.prefetch_width:
                 raise ValueError("Compact GPU staging requires canonical prefetch and the completion hook")
@@ -628,6 +669,8 @@ class HostStore:
                 self.prefetch_width,
                 shared_staging=banks[index % 2] if banks is not None else None,
                 gross_rows=gross_rows,
+                ranked_staging=((scratch, owners, index % 2, ranked_staging == "rank")
+                                if scratch is not None else None),
             )
             for index in range(pool.layer_num)
         ]
@@ -646,6 +689,8 @@ class HostStore:
             ]
         shared_bytes = (sum(tensor.nbytes for bank in banks for tensor in bank)
                         if banks is not None else 0)
+        if scratch is not None:
+            shared_bytes = sum(t.nbytes for t in scratch)
         main_bytes = shared_bytes + sum(layer.hot_k.nbytes + layer.hot_v.nbytes
                                         for layer in self.layers if layer.gpu)
         metadata_bytes = sum(layer.gpu.metadata_bytes for layer in self.layers if layer.gpu)
@@ -665,6 +710,7 @@ class HostStore:
                 "gpu_cache_metadata_bytes": metadata_bytes,
                 "gpu_reserved_main_kv_bytes": main_bytes,
                 **({"gpu_shared_prefetch_bytes": shared_bytes} if shared else {}),
+                **({"gpu_shared_scratch_bytes": shared_bytes} if scratch is not None else {}),
                 "cache_capacity_tokens_per_layer": capacity,
                 "logical_pool_tokens": pool.size,
                 "layer_count": pool.layer_num,
@@ -695,7 +741,10 @@ class HostStore:
         # The layer arena and its transient rows are already reserved. Finish
         # the commit before the next batch may reuse any of those slots.
         for layer in self.layers:
-            layer.gpu.finish_decode(completed)
+            if layer.shared_cache is None:
+                layer.gpu.finish_decode(completed)
+            elif layer.shared_cache.n or layer.shared_cache.pending:
+                raise RuntimeError("Shared layer must finish before publishing completion")
         if commit_start is not None:
             end = self.begin_decode_probe()
             rids = [req.rid for req in requests]

@@ -79,7 +79,8 @@ def release_slots(Slots, Map, Keep, Free, Count, CAP: tl.constexpr, BLOCK: tl.co
 @triton.jit
 def route_misses(Missing, Origins, N, Tick, Keep, Free, Counters, Map, Slots, Last,
                  Direct, DirectDst, Bypass, BypassDst, Promote, PromoteDst,
-                 CAP: tl.constexpr, PREF: tl.constexpr, BLOCK: tl.constexpr):
+                 CAP: tl.constexpr, PREF_OFFSET: tl.constexpr, BYPASS_OFFSET: tl.constexpr,
+                 BLOCK: tl.constexpr):
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     row = tl.load(Missing + i, i < N, -1)
     previous = tl.load(Origins + i, i < N, -1)
@@ -90,10 +91,10 @@ def route_misses(Missing, Origins, N, Tick, Keep, Free, Counters, Map, Slots, La
     base = tl.atomic_add(Counters, n, n != 0, sem="relaxed")
     scratch_base = tl.atomic_add(Counters + 1, m, m != 0, sem="relaxed")
     index = base + tl.cumsum(accepted.to(tl.int32), axis=0) - 1
-    scratch = PREF + scratch_base + tl.cumsum(spill.to(tl.int32), axis=0) - 1
+    scratch = BYPASS_OFFSET + scratch_base + tl.cumsum(spill.to(tl.int32), axis=0) - 1
     slot = tl.load(Free + index, accepted, -1)
     prefetched = previous < -1
-    temporary = tl.where(prefetched, -2 - previous, scratch)
+    temporary = tl.where(prefetched, PREF_OFFSET - 2 - previous, scratch)
     visible = tl.where(accepted & ~prefetched, slot, CAP + temporary)
     tl.store(Map + row, visible, row >= 0)
     tl.store(Slots + slot, row, accepted)
@@ -117,7 +118,7 @@ def publish_admissions(Missing, DirectDst, Map, N, BLOCK: tl.constexpr):
 class SharedLiveCache:
     """One layer's state with caller-owned scratch shared across serialized layers."""
 
-    def __init__(self, host, capacity, batch, width, scratch, *, ranked):
+    def __init__(self, host, capacity, batch, width, scratch, *, ranked, banks=None, bank=0):
         k, v = host
         if (not 0 < capacity <= batch * 2048 or not 0 < width <= 2048
                 or k.shape != v.shape or k.dtype != v.dtype
@@ -134,10 +135,18 @@ class SharedLiveCache:
         self.marker = -2 - self.prefetch_rows
         self.ranked = ranked
         self.scratch = scratch
-        required = self.prefetch_rows + self.demand_rows - capacity
+        self.banks = [None] if banks is None else banks
+        if not 0 <= bank < len(self.banks):
+            raise ValueError("Invalid shared prefetch bank index")
+        self.bank = bank
+        self.prefetch_offset = bank * self.prefetch_rows
+        self.bypass_offset = len(self.banks) * self.prefetch_rows
+        required = self.bypass_offset + self.demand_rows - capacity
         if any(t.shape != (required, *k.shape[1:]) or t.device != device
                or t.dtype != k.dtype or not t.is_contiguous() for t in scratch):
             raise ValueError("Scratch must fit prefetch plus one batch of bypass rows")
+        self.prefetch_bank = tuple(t.narrow(0, self.prefetch_offset, self.prefetch_rows)
+                                   for t in scratch)
         self.resident = tuple(torch.empty((capacity, *k.shape[1:]), device=device, dtype=k.dtype)
                               for _ in range(2))
 
@@ -174,8 +183,10 @@ class SharedLiveCache:
         self.tick = 0
 
     def invalidate(self, rows):
-        if self.n or self.pending:
-            raise RuntimeError("Invalidate KV before issuing prefetch")
+        # Issued copies run on this same stream. Invalidating after issue
+        # removes an obsolete prefetch mapping before a new host version.
+        if self.n:
+            raise RuntimeError("Cannot replace KV while attention is reading it")
         if rows.numel():
             invalidate[(triton.cdiv(rows.numel(), 256),)](
                 rows, self.map, self.slots, rows.numel(), 256,
@@ -186,10 +197,13 @@ class SharedLiveCache:
         if self.pending or self.n or count > self.prefetch_rows:
             raise RuntimeError("Invalid shared-cache prefetch")
         if count:
+            if self.banks[self.bank] is not None:
+                raise RuntimeError("Shared prefetch bank is still owned by another layer")
+            self.banks[self.bank] = self
             mark_prefetch[(triton.cdiv(count, 256),)](
                 ids, self.map, *self.prefetch, count, self.rows, 256,
             )
-            self._copy(self.host, self.scratch, self.prefetch, count)
+            self._copy(self.host, self.prefetch_bank, self.prefetch, count)
         self.pending = count
 
     def _copy(self, source, dest, plan, size):
@@ -222,7 +236,7 @@ class SharedLiveCache:
         route_misses[grid](
             self.missing, self.origins, n, self.tick, self.keep, self.free, self.counters,
             self.map, self.slots, self.last, *self.direct, *self.bypass, *self.promote,
-            self.capacity, self.prefetch_rows, 256,
+            self.capacity, self.prefetch_offset, self.bypass_offset, 256,
         )
         self._copy(self.host, self.resident, self.direct, n)
         self._copy(self.host, self.scratch, self.bypass, n)
@@ -240,5 +254,6 @@ class SharedLiveCache:
             clear_prefetch[(triton.cdiv(self.pending, 256),)](
                 self.prefetch[0], self.map, self.pending, self.rows, 256,
             )
+            self.banks[self.bank] = None
         self.n = self.pending = 0
         self.tick += 1
