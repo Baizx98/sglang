@@ -81,7 +81,8 @@ def launch(root, mode, cfg, schedule):
     opts=dict(CUDA_VISIBLE_DEVICES=GPUS[0],KEYE_SM80_DSA="1",KEYE_SM80_EXACT_TOPK="1",
         KEYE_HORIZON_STORAGE="lru",KEYE_HORIZON_HOST_RADIX="1",
         KEYE_HORIZON_CACHE_TOKENS=str(4*cfg.capacity),KEYE_HORIZON_COMPACT_BATCH_KV="1",
-        KEYE_HORIZON_CANONICAL_PREFETCH_WIDTH="512",KEYE_HORIZON_TURN_POLICY=mode,
+        KEYE_HORIZON_CANONICAL_PREFETCH_WIDTH="512",
+        KEYE_HORIZON_TURN_POLICY="lru" if cfg.ranked_admission else mode,
         KEYE_HORIZON_PROBE_DIR=str(root/"probe"),KEYE_HORIZON_RID_PREFIX=PREFIX,
         KEYE_HORIZON_SELECTION_PREFIX=PREFIX,KEYE_SM80_PREFILL_SCORE_CHUNK="64",
         OPENBLAS_NUM_THREADS="4",OMP_NUM_THREADS="4",PYTHONUNBUFFERED="1",
@@ -93,6 +94,8 @@ def launch(root, mode, cfg, schedule):
         opts["KEYE_HORIZON_TURN_DEFER_COMMIT"] = "1"
     if cfg.capture_physical:
         opts["KEYE_HORIZON_PHYSICAL_TRACE"] = "1"
+    if cfg.ranked_admission:
+        opts["KEYE_HORIZON_SHARED_ADMISSION"] = "rank" if mode == "rank" else "incumbent"
     if cfg.shared_staging:
         opts["KEYE_HORIZON_TURN_COMPACT"] = "1"
     if cfg.dynamic:
@@ -167,7 +170,8 @@ def run_waves(url,root,mode,cfg,schedule):
         rows=list(jsonl(path)) if path.exists() else []
         frames = sum(len(x["request_ids"]) for x in rows if x["kind"] == "physical_batch")
         commits = sum(len(x["request_ids"]) for x in rows if x["kind"] == "turn_commit")
-        if frames == 48*steps and (not cfg.defer_eviction or commits == steps):
+        completion_probe = cfg.defer_eviction or (cfg.ranked_admission and cfg.capture_physical)
+        if frames == 48*steps and (not completion_probe or commits == steps):
             return
         time.sleep(1)
     raise RuntimeError("Incomplete layer probes")
@@ -200,19 +204,20 @@ def data(path):
     return rows, timings, commits, allocation
 
 
-def audit(root, schedule, deferred=False):
+def audit(root, schedule, deferred=False, modes=MODES, completion_probe=False):
+    test_mode = modes[1]
     by_wave={r["rid"]:wave for wave,g in enumerate(schedule) for r in g}
     for wave,_ in enumerate(schedule):
-        a,b=(json.loads((root/m/f"response-{wave}.json").read_text()) for m in MODES)
+        a,b=(json.loads((root/m/f"response-{wave}.json").read_text()) for m in modes)
         for x,y in zip(a,b,strict=True):
             assert x["output_ids"]==y["output_ids"]
             assert x["meta_info"]["output_token_logprobs"]==y["meta_info"]["output_token_logprobs"]
             assert x["meta_info"]["cached_tokens"]==y["meta_info"]["cached_tokens"]
-    (left,lt,lc,allocation),(right,rt,rc,right_allocation)=(data(root/m) for m in MODES)
+    (left,lt,lc,allocation),(right,rt,rc,right_allocation)=(data(root/m) for m in modes)
     if left.keys()!=right.keys() or tuple(lt)!=tuple(rt):
         raise ValueError("Actual live batches or their order differed; no paired comparison")
     assert allocation == right_allocation, "The live arms used different cache allocations"
-    if deferred:
+    if deferred or completion_probe:
         assert tuple(lc) == tuple(rc) == tuple(lt), "Every matched Decode batch must commit"
         assert all(lc[k]["completed_owner_mask"] == rc[k]["completed_owner_mask"] for k in lc)
     else:
@@ -234,16 +239,19 @@ def audit(root, schedule, deferred=False):
         assert not remainder
         # In both policies all current consumers are active. When they fill
         # the pool, both commits keep only those rows, with the same ID tie.
-        completed = lc[key]["completed_owner_mask"] if deferred else 0
-        saturated = gpu_cache and not completed and a["physical_selected"] >= resident_capacity
+        completed = lc[key]["completed_owner_mask"] if deferred or completion_probe else 0
+        saturated = (test_mode == "pause" and gpu_cache and not completed
+                     and a["physical_selected"] >= resident_capacity)
         inherited_equal_cache = previous_saturated.get(layer, False)
         if inherited_equal_cache:
             assert a["miss_copies"] == b["miss_copies"], (layer, key, "post-saturation demand")
             assert a["prefetch_copies"] == b["prefetch_copies"], (layer, key, "post-saturation prefetch")
         previous_saturated[layer] = saturated
         rows.append(dict(wave=wave,layer=layer,batch=len(key),max_step=max(s for _,s in key),
-            lru_demand=a["miss_copies"],pause_demand=b["miss_copies"],
-            lru_prefetch=a["prefetch_copies"],pause_prefetch=b["prefetch_copies"],
+            lru_demand=a["miss_copies"], lru_prefetch=a["prefetch_copies"],
+            **{f"{test_mode}_demand": b["miss_copies"], f"{test_mode}_prefetch": b["prefetch_copies"]},
+            **({"lru_d2d": a["promotion_copies"], "rank_d2d": b["promotion_copies"]}
+               if test_mode == "rank" else {}),
             logical_rows=a["logical_selected"],physical_rows=a["physical_selected"],row_bytes=a["main_row_bytes"],
             resident_capacity=resident_capacity,active_or_ready_mask=mask,completed_owner_mask=completed,
             saturates_resident=int(saturated),follows_saturated=int(inherited_equal_cache)))
@@ -252,7 +260,8 @@ def audit(root, schedule, deferred=False):
     for key,a in lt.items():
         b=rt[key]
         timing = dict(wave=by_wave[key[0][0]],batch=len(key),max_step=max(s for _,s in key),
-                      lru_model_ms=a["cuda_stream_span_ms"],pause_model_ms=b["cuda_stream_span_ms"])
+                      lru_model_ms=a["cuda_stream_span_ms"],
+                      **{f"{test_mode}_model_ms": b["cuda_stream_span_ms"]})
         if deferred:
             timing.update(lru_commit_ms=lc[key]["cuda_stream_span_ms"],
                           pause_commit_ms=rc[key]["cuda_stream_span_ms"],
@@ -269,8 +278,35 @@ def audit(root, schedule, deferred=False):
         matched_owner_mask_frames=sum(r["active_or_ready_mask"] >= 0 for r in rows),
         saturated_commits=sum(r["saturates_resident"] for r in rows),
         verified_equal_after_saturation=sum(r["follows_saturated"] for r in rows),
-        hardware="single A6000, CPU-offloaded weights",
+        policies=modes, hardware="single A6000, CPU-offloaded weights",
         contract="Paired full model HostStore. Probe timing is descriptive with CPU-offloaded weights."))
+
+
+def audit_ranked_positions(root, frozen):
+    """Check device-issued row copies against the independent CPU policy."""
+    import numpy as np
+
+    from horizonkv_live_physical_replay import read_tape
+    from horizonkv_mrc_rank_hysteresis import counter
+    from horizonkv_mrc_replay import compile_native, make_tape
+
+    native = compile_native(root)
+    result = {}
+    for arm, policy in (("lru", "incumbent"), ("rank", "incumbent-rank-bin32")):
+        path = root / arm / "probe/probe_rank_00.jsonl"
+        allocation, layers, occupied, counts = read_tape(path, frozen)
+        row_bytes = 2048 * allocation["layer_count"]
+        pool = allocation["host_main_kv_bytes"] // row_bytes
+        capacity = allocation["persistent_hbm_main_kv_bytes"] // row_bytes
+        for frames in layers:
+            tape = make_tape(pool, [f.demands for f in frames], [f.prefetch for f in frames],
+                             [f.writes for f in frames])
+            stats = counter(native, tape)(capacity, policy)
+            expected = np.array([f.expected for f in frames])
+            np.testing.assert_array_equal(stats[:, (2, 4)], expected)
+        result[arm] = dict(capacity=capacity, frames=counts["physical_batch"],
+                           occupied_model_steps=occupied, trace_sha256=digest(path))
+    save(root / "verified-ranked-positions.json", result)
 
 
 def main():
@@ -296,14 +332,23 @@ def main():
                    help="Record actual KV row identities and writes for offline replay")
     p.add_argument("--shared-staging", action="store_true",
                    help="Share adjacent-layer prefetch buffers and place true KV misses directly")
+    p.add_argument("--ranked-admission", action="store_true",
+                   help="Pair incumbent LRU and score-ordered admission with shared KV staging")
     p.add_argument("--startup-timeout", type=float, default=720,
                    help="Maximum seconds to wait for the model worker")
     p.add_argument("--cpu-offload-gb", type=int, default=28,
                    help="BF16 model weight budget in host memory, in GiB")
     p.add_argument("--mem-fraction-static", type=float, default=0.90,
                    help="SGLang memory fraction for profiling the maximum logical KV pool")
-    p.add_argument("--mode",choices=(*MODES,"both","audit"),default="both")
+    p.add_argument("--mode",choices=(*MODES,"rank","both","audit"),default="both")
     cfg=p.parse_args()
+    modes = ("lru", "rank") if cfg.ranked_admission else MODES
+    if cfg.mode not in (*modes, "both", "audit"):
+        p.error(f"--mode must be one of {', '.join((*modes, 'both', 'audit'))}")
+    if cfg.ranked_admission and (
+        not cfg.device_cache or cfg.defer_eviction or cfg.shared_staging or not 0 < cfg.capacity <= 2048
+    ):
+        p.error("--ranked-admission requires --device-cache and a per-request capacity of 1–2048")
     cfg.out=cfg.out.resolve()
     cfg.out.mkdir(exist_ok=True,parents=True)
     source=cfg.capture/"requests.jsonl"
@@ -313,8 +358,8 @@ def main():
         p.error("--dynamic requires --device-cache and --prime")
     if cfg.defer_eviction and not cfg.device_cache:
         p.error("--defer-eviction requires --device-cache")
-    if cfg.capture_physical and not cfg.defer_eviction:
-        p.error("--capture-physical requires --defer-eviction")
+    if cfg.capture_physical and not (cfg.defer_eviction or cfg.ranked_admission):
+        p.error("--capture-physical requires --defer-eviction or --ranked-admission")
     if cfg.shared_staging and not cfg.defer_eviction:
         p.error("--shared-staging requires --defer-eviction for the batch completion hook")
     if cfg.startup_timeout <= 0:
@@ -335,6 +380,7 @@ def main():
         defer_eviction=cfg.defer_eviction,startup_timeout=cfg.startup_timeout,
         cpu_offload_gb=cfg.cpu_offload_gb,mem_fraction_static=cfg.mem_fraction_static,
         capture_physical=cfg.capture_physical, shared_staging=cfg.shared_staging,
+        ranked_admission=cfg.ranked_admission,
         waves=[[{k:v for k,v in r.items() if k!="input_ids"} for r in w] for w in schedule])
     frozen_path = cfg.out/"frozen.json"
     if frozen_path.exists():
@@ -344,6 +390,7 @@ def main():
         previous.setdefault("defer_eviction", False)
         previous.setdefault("capture_physical", False)
         previous.setdefault("shared_staging", False)
+        previous.setdefault("ranked_admission", False)
         previous.setdefault("cohort", "swe")
         # Startup timeout does not affect requests, runtime or GPU allocation.
         comparable = {k for k in frozen if k != "startup_timeout"}
@@ -354,10 +401,13 @@ def main():
             p.error(f"Existing experiment uses different settings: {', '.join(mismatches)}")
     else:
         save(frozen_path, frozen)
-    for mode in MODES if cfg.mode=="both" else (() if cfg.mode=="audit" else (cfg.mode,)):
+    for mode in modes if cfg.mode == "both" else (() if cfg.mode == "audit" else (cfg.mode,)):
         launch(cfg.out/mode,mode,cfg,schedule)
-    if all((cfg.out/m/f"response-{len(schedule)-1}.json").exists() for m in MODES):
-        audit(cfg.out,schedule,deferred=cfg.defer_eviction)
+    if all((cfg.out/m/f"response-{len(schedule)-1}.json").exists() for m in modes):
+        audit(cfg.out, schedule, deferred=cfg.defer_eviction, modes=modes,
+              completion_probe=cfg.ranked_admission and cfg.capture_physical)
+        if cfg.ranked_admission and cfg.capture_physical and cfg.dynamic:
+            audit_ranked_positions(cfg.out, frozen)
 
 
 if __name__=="__main__":
