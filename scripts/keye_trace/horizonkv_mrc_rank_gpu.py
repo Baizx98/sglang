@@ -23,18 +23,25 @@ ROW_BYTES = 2048
 
 @triton.jit
 def touch_rank(Slots, Last, N, Tick, TOPK: tl.constexpr, RANKED: tl.constexpr,
-               BLOCK: tl.constexpr):
+               PRESERVE_HITS: tl.constexpr, BLOCK: tl.constexpr):
     lane = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     slot = tl.load(Slots + lane, lane < N, -1)
     rank = TOPK - 1 - lane % TOPK if RANKED else 0
+    valid = (lane < N) & (slot >= 0)
+    if PRESERVE_HITS:
+        # Duplicate demands agree on hit status. After the first write at
+        # this tick the packed same-step flag preserves the old classification.
+        before = tl.atomic_add(Last + slot, 0, valid, sem="relaxed")
+        incumbent = (before >= 0) & ((before // TOPK < Tick) | (before % TOPK >= 64))
+        rank = rank // 32 + 64 * incumbent.to(tl.int32)
     stamp = Tick * TOPK + rank
-    tl.atomic_max(Last + slot, stamp, (lane < N) & (slot >= 0), sem="relaxed")
+    tl.atomic_max(Last + slot, stamp, valid, sem="relaxed")
 
 
 @triton.jit
 def count_rank(SlotIds, Last, Groups, Bins, N, Tick, NB: tl.constexpr,
                TOPK: tl.constexpr, RANK_WIDTH: tl.constexpr, RANKED: tl.constexpr,
-               BLOCK: tl.constexpr):
+               PRESERVE_HITS: tl.constexpr, BLOCK: tl.constexpr):
     lane = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     row = tl.load(SlotIds + lane, lane < N, -1)
     stamp = tl.load(Last + lane, (lane < N) & (row >= 0), -1)
@@ -42,25 +49,34 @@ def count_rank(SlotIds, Last, Groups, Bins, N, Tick, NB: tl.constexpr,
     age = Tick - stamp // TOPK
     group = age
     if RANKED:
-        rank = (TOPK - 1 - stamp % TOPK) // RANK_WIDTH
-        group = tl.where(age == 0, rank, TOPK // RANK_WIDTH - 1 + age)
+        max_rank: tl.constexpr = 127 if PRESERVE_HITS else TOPK // RANK_WIDTH - 1
+        if PRESERVE_HITS:
+            rank = max_rank - stamp % TOPK
+        else:
+            rank = (TOPK - 1 - stamp % TOPK) // RANK_WIDTH
+        group = tl.where(age == 0, rank, max_rank + age)
     tl.store(Groups + lane, tl.where(valid, group, NB), lane < N)
     hist = tl.histogram(group, NB, mask=valid)
     tl.atomic_add(Bins + tl.arange(0, NB), hist, hist > 0, sem="relaxed")
 
 
+def group_bins(rank_width, preserve_hits):
+    return triton.next_power_of_2((128 if preserve_hits else TOPK // rank_width) + STEPS)
+
+
 class RankReplayCache(LiveCache):
     """Use the same arena and metadata footprint in both experimental arms."""
 
-    def __init__(self, k, v, capacity, gross, ranked, rank_width):
+    def __init__(self, k, v, capacity, gross, ranked, rank_width, preserve_hits):
         super().__init__(k, v, capacity, BATCH, PREFETCH, STEPS, "cuda", False,
                          defer_commit=True)
         self.ranked = ranked
         self.rank_width = rank_width
+        self.preserve_hits = ranked and preserve_hits
         before = self.bins.nbytes
         # Allocate the same maximum workspace to both arms, but scan only the
         # portion needed by each. The extra bins fit the charged gross budget.
-        self.group_bins = triton.next_power_of_2(TOPK // rank_width + STEPS)
+        self.group_bins = group_bins(rank_width, preserve_hits)
         self.bins = torch.zeros(self.group_bins, dtype=torch.int32, device="cuda")
         self.metadata_bytes += self.bins.nbytes - before
         assert self.capacity + BATCH * (TOPK + PREFETCH) == self.arena
@@ -72,7 +88,7 @@ class RankReplayCache(LiveCache):
         self._reserve(ids, self.need, BATCH * PREFETCH)
         slots = self.need[0][:n]
         touch_rank[(triton.cdiv(n, 256),)](slots, self.last, n, self.tick,
-                                          TOPK, self.ranked, 256)
+                                          TOPK, self.ranked, self.preserve_hits, 256)
         self._copy(n, self.need)
         if self.pending is not None:
             torch.cuda.current_stream().wait_stream(self.stream)
@@ -87,7 +103,8 @@ class RankReplayCache(LiveCache):
         bins = self.group_bins if self.ranked else triton.next_power_of_2(STEPS)
         grid = (triton.cdiv(self.arena, 512),)
         count_rank[grid](self.slot_ids, self.last, self.groups, self.bins,
-                         self.arena, self.tick, bins, TOPK, self.rank_width, self.ranked, 512)
+                         self.arena, self.tick, bins, TOPK, self.rank_width, self.ranked,
+                         self.preserve_hits, 512)
         group_cut[(1,)](self.bins, self.cut, self.tied, self.free_count,
                         self.capacity, bins)
         count_ids[grid](self.slot_ids, self.groups, self.cut, self.id_hist,
@@ -107,19 +124,22 @@ class RankReplayCache(LiveCache):
         self.tick = 0
 
 
-def expected_counts(native, path, capacity, ranked, rank_width):
+def expected_counts(native, path, capacity, ranked, rank_width, preserve_hits):
     tape = read_shadow(path)
     demand = concatenate(tape.demands)
     prefetch = concatenate(tape.prefetch)
     writes = concatenate(tape.writes)
     values = np.zeros((STEPS, 8), dtype=np.int64)
-    rank = (np.concatenate(tape.native) - 1) // rank_width + 1
+    rank = np.concatenate(tape.native)
+    if not preserve_hits:
+        rank = (rank - 1) // rank_width + 1
     arrays = (*demand, rank, *prefetch, *writes, values)
-    native(capacity, tape.pool, STEPS, 2 if ranked else 0, *(x.ctypes.data for x in arrays))
+    policy = (15 if preserve_hits else 2) if ranked else 0
+    native(capacity, tape.pool, STEPS, policy, *(x.ctypes.data for x in arrays))
     return values[:, (2, 4)]
 
 
-def run_pair(native, path, capacity, gross, rank_width, repeats):
+def run_pair(native, path, capacity, gross, rank_width, preserve_hits, repeats):
     from sglang.srt.layers.attention.keye_dsa_sm80 import KeyeDSAWorkspace, keye_dsa_paged_attention
 
     with np.load(path, allow_pickle=False) as tape:
@@ -163,7 +183,7 @@ def run_pair(native, path, capacity, gross, rank_width, repeats):
     graphs, caches, expected, position_buffers = [], [], [], []
     warm = torch.cuda.Stream()
     for ranked in (False, True):
-        cache = RankReplayCache(*host, capacity, gross, ranked, rank_width)
+        cache = RankReplayCache(*host, capacity, gross, ranked, rank_width, preserve_hits)
         positions = torch.arange(cache.arena, device="cuda", dtype=torch.int32)
         position_buffers.append(positions)  # Keep the graph's input pointers alive.
         caches.append(cache)
@@ -171,7 +191,7 @@ def run_pair(native, path, capacity, gross, rank_width, repeats):
         with torch.cuda.stream(warm):
             counts, outputs = execute(cache, positions, verify=True)
         torch.cuda.current_stream().wait_stream(warm)
-        counts_cpu = expected_counts(native, path, cache.capacity, ranked, rank_width)
+        counts_cpu = expected_counts(native, path, cache.capacity, ranked, rank_width, preserve_hits)
         np.testing.assert_array_equal(counts, counts_cpu)
         expected.append(counts_cpu[8:].sum(axis=0))
         if ranked:
@@ -191,6 +211,7 @@ def run_pair(native, path, capacity, gross, rank_width, repeats):
     measurements = []
     start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
     cohort, layer = path.stem.rsplit("-l", 1)
+    policies = ("lru", "incumbent-rank-bin32" if preserve_hits else "native-order")
     for trial in range(repeats):
         for index in (trial % 2, 1 - trial % 2):
             start.record()
@@ -199,7 +220,7 @@ def run_pair(native, path, capacity, gross, rank_width, repeats):
             end.synchronize()
             cache = caches[index]
             measurements.append(dict(
-                cohort=cohort, layer=int(layer), trial=trial, policy=("lru", "native-order")[index],
+                cohort=cohort, layer=int(layer), trial=trial, policy=policies[index],
                 gross_rows=gross, effective_capacity=cache.capacity, arena_rows=cache.arena,
                 accounted_bytes=cache.k.nbytes + cache.v.nbytes + cache.metadata_bytes,
                 prefetch_rows=int(expected[index][0]), demand_rows=int(expected[index][1]),
@@ -217,8 +238,11 @@ def main():
     parser.add_argument("--layers", nargs="+", type=int, default=[1, 12, 24, 36, 47])
     parser.add_argument("--capacity", type=int, default=6144)
     parser.add_argument("--rank-width", type=int, choices=(1, 32), default=32)
+    parser.add_argument("--preserve-hits", action="store_true")
     parser.add_argument("--repeats", type=int, default=11)
     cfg = parser.parse_args()
+    if cfg.preserve_hits and cfg.rank_width != 32:
+        parser.error("--preserve-hits requires --rank-width 32")
     require_exclusive_device()
     device = torch.cuda.get_device_properties(0)
     assert str(device.uuid).removeprefix("GPU-") == GPU.removeprefix("GPU-")
@@ -234,7 +258,7 @@ def main():
             with np.load(path, allow_pickle=False) as raw:
                 rows = int(raw["pool_rows"])
             transient = BATCH * (TOPK + PREFETCH)
-            bins = triton.next_power_of_2(TOPK // cfg.rank_width + STEPS)
+            bins = group_bins(cfg.rank_width, cfg.preserve_hits)
             id_bins = triton.next_power_of_2(triton.cdiv(rows, 128))
             parent_bins = triton.next_power_of_2(5 * STEPS + 4)
             capacity = cfg.capacity
@@ -247,7 +271,7 @@ def main():
                 capacity = charged
             gross = capacity + triton.cdiv(4 * max(0, bins - parent_bins), ROW_BYTES)
             print(cohort, layer, gross, flush=True)
-            result = run_pair(native, path, capacity, gross, cfg.rank_width, cfg.repeats)
+            result = run_pair(native, path, capacity, gross, cfg.rank_width, cfg.preserve_hits, cfg.repeats)
             assert all(r["effective_capacity"] == cfg.capacity for r in result)
             require_exclusive_device()
             output.extend(result)
