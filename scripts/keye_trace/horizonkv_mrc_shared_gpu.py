@@ -108,7 +108,7 @@ def attend(query, resident, slots, workspace, scratch=None):
     )
 
 
-def pair(native, paths, repeats, online, selector):
+def pair(native, paths, repeats, online, selector, async_prefetch, phase_events):
     generator = torch.Generator().manual_seed(SEED)
     plans = [[build_frames(native, p, policy) for p in paths] for policy in POLICIES]
     cpu = [[torch.empty((pool, 4, 128), dtype=torch.bfloat16, pin_memory=True)
@@ -119,15 +119,23 @@ def pair(native, paths, repeats, online, selector):
     def arena(rows):
         return tuple(torch.empty((rows, 4, 128), dtype=torch.bfloat16, device="cuda") for _ in range(2))
 
-    scratch = arena(SCRATCH_ROWS)
+    scratch = arena(SCRATCH_ROWS + PREFETCH_ROWS * async_prefetch)
     work = KeyeDSAWorkspace()
     inputs = [[frames if online else list(map(to_cuda, frames)) for frames, _, _ in group]
               for group in plans]
     caches = raw = None
     if online:
-        caches = [[SharedLiveCache(host, CAP, BATCH, PREFETCH_ROWS // BATCH, scratch,
-                                   ranked=(mode == POLICIES[1]), selector=selector) for host in cpu]
-                  for mode in POLICIES]
+        caches = []
+        for mode in POLICIES:
+            owners = [None, None] if async_prefetch else None
+            stream = torch.cuda.Stream() if async_prefetch else None
+            caches.append([
+                SharedLiveCache(host, CAP, BATCH, PREFETCH_ROWS // BATCH, scratch,
+                                ranked=(mode == POLICIES[1]), selector=selector,
+                                banks=owners, bank=layer % 2 if async_prefetch else 0,
+                                prefetch_stream=stream)
+                for layer, host in enumerate(cpu)
+            ])
         layers = [[c.resident for c in group] for group in caches]
         raw = []
         for path in paths:
@@ -139,7 +147,13 @@ def pair(native, paths, repeats, online, selector):
 
     steps_per_layer = len(inputs[0][0])
 
-    def execute(policy, begin, end, verify=False):
+    def issue(cache, layer, tick, events):
+        cache.phase_events = None if events is None else events[tick, layer]
+        writes, predicted, _ = raw[layer][tick]
+        cache.invalidate(writes)
+        cache.issue(predicted)
+
+    def execute(policy, begin, end, verify=False, events=None):
         # Reuse exactly one scratch arena across both layers. Promotion runs
         # after that layer's read and before any later overwrite of scratch.
         outputs = []
@@ -147,15 +161,23 @@ def pair(native, paths, repeats, online, selector):
             for cache in caches[policy]:
                 cache.reset()
         for tick in range(begin, end):
+            if async_prefetch:
+                issue(caches[policy][0], 0, tick, events)
             for layer, frames in enumerate(inputs[policy]):
                 step = frames[tick]
                 kv = layers[policy][layer]
                 if online:
                     cache = caches[policy][layer]
-                    writes, predicted, demand = raw[layer][tick]
-                    cache.invalidate(writes)
-                    cache.issue(predicted)
+                    _, predicted, demand = raw[layer][tick]
+                    if not async_prefetch:
+                        issue(cache, layer, tick, events)
+                    elif layer + 1 < len(paths):
+                        issue(caches[policy][layer + 1], layer + 1, tick, events)
+                    if events is not None:
+                        events[tick, layer]["demand_begin"].record()
                     slots = cache.stage(demand)
+                    if events is not None:
+                        events[tick, layer]["demand_ready"].record()
                     if verify:
                         assert int((cache.prefetch[0][:predicted.numel()] >= 0).sum()) == step.counts[2]
                         assert sum(int((buf[0][:demand.numel()] >= 0).sum())
@@ -184,7 +206,12 @@ def pair(native, paths, repeats, online, selector):
                         torch.testing.assert_close(out, check, rtol=0, atol=0)
                     outputs.append(out.clone())
                 if online:
+                    if events is not None:
+                        events[tick, layer]["attention_end"].record()
                     cache.finish()
+                    if events is not None:
+                        events[tick, layer]["promotion_end"].record()
+                        cache.phase_events = None
                 else:
                     copy(scratch, kv, step.promote)
         return outputs
@@ -229,7 +256,39 @@ def pair(native, paths, repeats, online, selector):
                 row.update(prefetch_rows=int(steady[2]), demand_rows=int(steady[4]),
                            d2d_rows=int(steady[7] + steady[8]),
                            policy_metadata_bytes=sum(c.metadata_bytes for c in caches[arm]) if online else 0)
-    return measurements
+    phases = []
+    if phase_events:
+        names = ("prefetch_begin", "prefetch_end", "demand_begin", "join_begin",
+                 "join_end", "demand_ready", "attention_end", "promotion_end")
+        for arm in range(2):
+            prefix, _ = graphs[arm]
+            origin = torch.cuda.Event(enable_timing=True, external=True)
+            events = {(tick, layer): {
+                name: torch.cuda.Event(enable_timing=True, external=True) for name in names
+            } for tick in range(FIRST, steps_per_layer) for layer in range(len(paths))}
+            # Prefix captured the Python tick values for 0..FIRST-1. Set the
+            # correct host-side tick before capturing this separate profile.
+            for cache in caches[arm]:
+                cache.tick = FIRST
+            profile = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(profile):
+                origin.record()
+                execute(arm, FIRST, steps_per_layer, events=events)
+            prefix.replay()
+            profile.replay()
+            torch.cuda.synchronize()
+            for (tick, layer), recorded in events.items():
+                has_prefetch = raw[layer][tick][1].numel() != 0
+                times = {
+                    name + "_us": (
+                        1000 * origin.elapsed_time(event)
+                        if has_prefetch or not name.startswith("prefetch")
+                        else None
+                    )
+                    for name, event in recorded.items()
+                }
+                phases.append(dict(policy=POLICIES[arm], step=tick, layer_slot=layer, **times))
+    return measurements, phases
 
 
 def main():
@@ -242,18 +301,25 @@ def main():
     ap.add_argument("--plan-only", action="store_true")
     ap.add_argument("--online", action="store_true")
     ap.add_argument("--selector", choices=("topk", "bucket"), default="topk")
+    ap.add_argument("--async-prefetch", action="store_true")
+    ap.add_argument("--phase-events", action="store_true",
+                    help="Record CUDA event timestamps in a separate profiled replay")
     cfg = ap.parse_args()
     if cfg.plan_only and cfg.online:
         ap.error("--plan-only and --online are mutually exclusive")
     if cfg.selector != "topk" and not cfg.online:
         ap.error("--selector controls only --online")
+    if cfg.phase_events and not cfg.online:
+        ap.error("--phase-events requires --online")
+    if cfg.async_prefetch and (not cfg.online or len(cfg.layers) < 2):
+        ap.error("--async-prefetch requires --online and at least two layers")
     if not cfg.plan_only:
         require_exclusive_device()
         device = torch.cuda.get_device_properties(0)
         assert str(device.uuid).removeprefix("GPU-") == GPU.removeprefix("GPU-")
     cfg.out.mkdir(parents=True, exist_ok=True)
     native = compile_native(cfg.out)
-    rows, inputs = [], {}
+    rows, inputs, phases = [], {}, []
     for cohort in cfg.cohorts:
         paths = [cfg.tapes / f"{cohort}-l{layer:02d}.npz" for layer in cfg.layers]
         inputs.update({str(p): digest(p) for p in paths})
@@ -269,17 +335,26 @@ def main():
             continue
         require_exclusive_device()
         print(cohort, cfg.layers, flush=True)
-        rows.extend(dict(cohort=cohort, **row) for row in pair(native, paths, cfg.repeats, cfg.online, cfg.selector))
+        result, timestamps = pair(native, paths, cfg.repeats, cfg.online, cfg.selector,
+                                  cfg.async_prefetch, cfg.phase_events)
+        rows.extend(dict(cohort=cohort, **row) for row in result)
+        phases.extend(dict(cohort=cohort, layer=cfg.layers[row["layer_slot"]], **row) for row in timestamps)
         require_exclusive_device()
     export(cfg.out / ("plan.csv" if cfg.plan_only else "gpu-shared.csv"), rows)
+    if phases:
+        export(cfg.out / "gpu-phases.csv", phases)
+    scratch_bytes = (SCRATCH_ROWS + PREFETCH_ROWS * cfg.async_prefetch) * ROW_BYTES
     save(cfg.out / "shared.json", dict(
         inputs=inputs, layers=cfg.layers, plan_only=cfg.plan_only, seed=SEED,
-        arena_bytes=(len(cfg.layers) * CAP + SCRATCH_ROWS) * ROW_BYTES,
-        resident_bytes_per_layer=CAP * ROW_BYTES, shared_scratch_bytes=SCRATCH_ROWS * ROW_BYTES,
+        arena_bytes=len(cfg.layers) * CAP * ROW_BYTES + scratch_bytes,
+        resident_bytes_per_layer=CAP * ROW_BYTES, shared_scratch_bytes=scratch_bytes,
         source_commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         gpu_uuid=None if cfg.plan_only else GPU, torch=str(torch.__version__), cuda=torch.version.cuda,
         online=cfg.online, selector=cfg.selector if cfg.online else None,
-        scope=("online admission and traffic plus attention; serial phases; excludes indexer"
+        async_prefetch=cfg.async_prefetch, phase_events=cfg.phase_events,
+        scope=("online admission and traffic plus attention; next-layer overlap; excludes indexer"
+               if cfg.async_prefetch else
+               "online admission and traffic plus attention; serial phases; excludes indexer"
                if cfg.online else "preplanned address traffic and attention; serial phases; excludes indexer"),
     ))
 
