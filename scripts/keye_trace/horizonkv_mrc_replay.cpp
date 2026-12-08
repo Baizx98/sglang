@@ -8,6 +8,7 @@
 enum Policy {
     Lru, Incumbent, Rank, Score, ScoreBridge, Lfu4, Lfu16,
     HashOrder, EarlyRow, RankIncumbent,
+    NativeAge1, NativeAge2, NativeAge4, NativeAge8, RecentTwo,
 };
 
 struct Decision {
@@ -29,6 +30,8 @@ extern "C" void replay_mrc(
     std::vector<uint8_t> resident(rows), prefetched(rows), seen(rows), evicted(rows);
     std::vector<uint16_t> signal(rows);
     std::vector<float> heat(rows), decay(steps + 1);
+    const bool native_age = policy >= NativeAge1 && policy <= NativeAge8;
+    const int age_credit = native_age ? 1 << (policy - NativeAge1) : 0;
     const bool lfu = policy == Lfu4 || policy == Lfu16;
     if (lfu) {
         const float half_life = policy == Lfu4 ? 4 : 16;
@@ -43,6 +46,7 @@ extern "C" void replay_mrc(
             const int r = writes[i];
             resident[r] = prefetched[r] = seen[r] = evicted[r] = 0;
             last[r] = -1;
+            signal[r] = 0;
             heat[r] = 0;
         }
         held.erase(std::remove_if(held.begin(), held.end(),
@@ -74,7 +78,10 @@ extern "C" void replay_mrc(
             }
             if (lfu) heat[r] = 1 + heat[r] * decay[tick - last[r]];
             if (policy == Incumbent) signal[r] = hit;
-            if (policy == Rank || policy == Score || policy == ScoreBridge ||
+            if (policy == RecentTwo) {
+                signal[r] = last[r] == tick - 1 && tick != 0;
+            }
+            if (native_age || policy == Rank || policy == Score || policy == ScoreBridge ||
                 policy == HashOrder || policy == EarlyRow) {
                 signal[r] = rank[i];
             } else if (policy == RankIncumbent) {
@@ -95,6 +102,12 @@ extern "C" void replay_mrc(
             float priority = last[r];
             if (lfu) {
                 priority = heat[r] * decay[tick - last[r]];
+            } else if (native_age) {
+                // Work in fractions of a step. A late Top-k entry gets
+                // zero credit, and the first entry gets age_credit steps.
+                priority += age_credit * (signal[r] - 1) / 2047.0f;
+            } else if (policy == RecentTwo) {
+                priority += signal[r] * 2;
             } else if (policy != Lru && policy != ScoreBridge) {
                 const float tie = last[r] == tick ? signal[r] / 8193.0f : 0;
                 priority += tie;
