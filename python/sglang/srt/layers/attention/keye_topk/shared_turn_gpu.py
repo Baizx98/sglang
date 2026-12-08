@@ -5,6 +5,7 @@ import triton
 import triton.language as tl
 
 from .compact_turn_gpu import clear_prefetch, lookup_demand, mark_prefetch
+from .shared_admission_cut import BucketSelector
 from .turn_gpu import PinnedPointer, copy_rows, invalidate
 
 
@@ -118,7 +119,8 @@ def publish_admissions(Missing, DirectDst, Map, N, BLOCK: tl.constexpr):
 class SharedLiveCache:
     """One layer's state with caller-owned scratch shared across serialized layers."""
 
-    def __init__(self, host, capacity, batch, width, scratch, *, ranked, banks=None, bank=0):
+    def __init__(self, host, capacity, batch, width, scratch, *, ranked, banks=None, bank=0,
+                 selector="topk"):
         k, v = host
         if (not 0 < capacity <= batch * 2048 or not 0 < width <= 2048
                 or k.shape != v.shape or k.dtype != v.dtype
@@ -156,19 +158,27 @@ class SharedLiveCache:
         self.map = ints(self.rows + 1)
         self.slots, self.last, self.free = (ints(capacity) for _ in range(3))
         self.missing, self.origins, self.rank, self.selected = (ints(self.demand_rows) for _ in range(4))
-        self.keys = torch.empty(capacity + self.demand_rows, dtype=torch.int64, device=device)
-        self.keep = ints(len(self.keys))
-        self.winner_keys = self.keys.new_empty(capacity)
-        self.winners = self.keys.new_empty(capacity)
+        self.keep = ints(capacity + self.demand_rows)
+        if selector == "bucket":
+            self.selector = BucketSelector(capacity, self.demand_rows, self.rows, device)
+            selection_bytes = self.selector.metadata_bytes
+        elif selector == "topk":
+            self.selector = None
+            self.keys = torch.empty(len(self.keep), dtype=torch.int64, device=device)
+            self.winner_keys = self.keys.new_empty(capacity)
+            self.winners = self.keys.new_empty(capacity)
+            selection_bytes = self.keys.nbytes + self.winner_keys.nbytes + self.winners.nbytes
+        else:
+            raise ValueError("Shared admission selector must be topk or bucket")
         self.free_count = ints(1)
         self.counters = ints(2)
         self.prefetch = tuple(ints(self.prefetch_rows) for _ in range(2))
         self.direct, self.bypass, self.promote = (
             tuple(ints(self.demand_rows) for _ in range(2)) for _ in range(3)
         )
-        self.metadata_bytes = sum(t.nbytes for t in (
+        self.metadata_bytes = selection_bytes + sum(t.nbytes for t in (
             self.map, self.slots, self.last, self.free, self.missing, self.origins, self.rank,
-            self.selected, self.keys, self.keep, self.winner_keys, self.winners, self.free_count,
+            self.selected, self.keep, self.free_count,
             self.counters, *self.prefetch, *self.direct, *self.bypass, *self.promote,
         ))
         self.n = self.pending = 0
@@ -220,14 +230,17 @@ class SharedLiveCache:
         if self.ranked:
             self.rank.zero_()
             best_rank[grid](ids, self.map, self.rank, n, self.marker, 256)
-        admission_keys[(triton.cdiv(self.capacity + n, 256),)](
-            self.slots, self.last, self.missing, self.rank, self.keys,
-            n, self.tick, self.capacity, self.rows, self.ranked, 256,
-        )
-        torch.topk(self.keys[:self.capacity + n], self.capacity, sorted=False,
-                   out=(self.winner_keys, self.winners))
-        self.keep.zero_()
-        mark_kept[resident_grid](self.winners, self.keep, self.capacity, 256)
+        if self.selector is not None:
+            self.selector.select(self, n)
+        else:
+            admission_keys[(triton.cdiv(self.capacity + n, 256),)](
+                self.slots, self.last, self.missing, self.rank, self.keys,
+                n, self.tick, self.capacity, self.rows, self.ranked, 256,
+            )
+            torch.topk(self.keys[:self.capacity + n], self.capacity, sorted=False,
+                       out=(self.winner_keys, self.winners))
+            self.keep.zero_()
+            mark_kept[resident_grid](self.winners, self.keep, self.capacity, 256)
         self.free_count.zero_()
         self.counters.zero_()
         release_slots[resident_grid](

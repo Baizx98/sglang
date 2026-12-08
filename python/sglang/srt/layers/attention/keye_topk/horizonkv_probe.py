@@ -299,6 +299,7 @@ class HostLayer:
                 self.shared_cache = self.gpu = SharedLiveCache(
                     (self.k, self.v), capacity, batch, prefetch_width, scratch,
                     ranked=ranked, banks=banks, bank=bank,
+                    selector=os.getenv("KEYE_HORIZON_SHARED_SELECTOR", "topk"),
                 )
             elif shared_staging is not None:
                 from .compact_turn_gpu import CompactLiveCache
