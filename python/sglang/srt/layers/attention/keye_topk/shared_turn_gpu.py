@@ -5,13 +5,14 @@ import triton
 import triton.language as tl
 
 from .compact_turn_gpu import clear_prefetch, lookup_demand, mark_prefetch
-from .shared_admission_cut import BucketSelector
+from .shared_admission_cut import PACKED_BASE, BucketSelector
 from .turn_gpu import PinnedPointer, copy_rows, invalidate
 
 
 @triton.jit
 def register_demands(Ids, Map, Last, Missing, Origins, N, Tick,
-                     ROWS: tl.constexpr, MARKER: tl.constexpr, BLOCK: tl.constexpr):
+                     ROWS: tl.constexpr, MARKER: tl.constexpr, PACKED: tl.constexpr,
+                     FOLD_RANK: tl.constexpr, BLOCK: tl.constexpr):
     lane = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     row = tl.load(Ids + lane, lane < N, -1)
     valid = (lane < N) & (row >= 0)
@@ -20,10 +21,18 @@ def register_demands(Ids, Map, Last, Missing, Origins, N, Tick,
     hit = valid & (old >= 0)
     tl.atomic_xchg(Last + old, Tick, hit, sem="relaxed")
     missing = valid & (old < 0) & (old > MARKER)
+    rank = (2047 - lane % 2048) // 32 if FOLD_RANK else 0
+    claim = PACKED_BASE + lane * 64 + rank if PACKED else MARKER - lane
     observed = tl.atomic_cas(Map + tl.where(missing, row, ROWS),
                              tl.where(missing, old, 0).to(tl.int32),
-                             (MARKER - lane).to(tl.int32), sem="relaxed")
+                             claim.to(tl.int32), sem="relaxed")
     first = missing & (observed == old)
+    if FOLD_RANK:
+        registered = tl.where(missing, observed, old)
+        duplicate = valid & ~hit & ~first & (registered <= MARKER)
+        # The first lane's high bits never change. Later aliases only increase
+        # its low six bits, regardless of which alias wins the initial CAS.
+        tl.atomic_max(address, (registered & ~63) | rank, duplicate, sem="relaxed")
     tl.store(Missing + lane, tl.where(first, row, -1), lane < N)
     tl.store(Origins + lane, tl.where(first, old, -1), lane < N)
 
@@ -38,16 +47,21 @@ def best_rank(Ids, Map, Rank, N, MARKER: tl.constexpr, BLOCK: tl.constexpr):
 
 
 @triton.jit
-def admission_keys(Slots, Last, Missing, Rank, Keys, N, Tick,
+def admission_keys(Slots, Last, Missing, Rank, Map, Keys, N, Tick,
                    CAP: tl.constexpr, ROWS: tl.constexpr, RANKED: tl.constexpr,
-                   BLOCK: tl.constexpr):
+                   PACKED: tl.constexpr, BLOCK: tl.constexpr):
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     old = i < CAP
     new = (i >= CAP) & (i < CAP + N)
     hit_row = tl.load(Slots + i, old, -1)
     last = tl.load(Last + i, old & (hit_row >= 0), 0)
     miss_row = tl.load(Missing + i - CAP, new, -1)
-    rank = tl.load(Rank + i - CAP, new, 0) if RANKED else 0
+    rank = 0
+    if RANKED:
+        if PACKED:
+            rank = tl.load(Map + miss_row, new & (miss_row >= 0), 0) & 63
+        else:
+            rank = tl.load(Rank + i - CAP, new, 0)
     # All current hits stay ahead of misses. All misses stay ahead of old
     # history. Row ID resolves the remaining ties independently of CAS order.
     group = tl.where(old, last.to(tl.int64) * 128 + tl.where(last == Tick, 127, 0),
@@ -120,7 +134,7 @@ class SharedLiveCache:
     """One layer's state with caller-owned scratch shared across serialized layers."""
 
     def __init__(self, host, capacity, batch, width, scratch, *, ranked, banks=None, bank=0,
-                 selector="topk", prefetch_stream=None):
+                 selector="topk", prefetch_stream=None, packed_rank=False):
         k, v = host
         if (not 0 < capacity <= batch * 2048 or not 0 < width <= 2048
                 or k.shape != v.shape or k.dtype != v.dtype
@@ -136,6 +150,9 @@ class SharedLiveCache:
         self.demand_rows = batch * 2048
         self.marker = -2 - self.prefetch_rows
         self.ranked = ranked
+        self.packed_rank = packed_rank
+        if packed_rank and int(PACKED_BASE) + self.demand_rows * 64 >= self.marker:
+            raise ValueError("Packed admissions overflow the temporary directory range")
         self.prefetch_stream = prefetch_stream
         self.prefetch_done = torch.cuda.Event() if prefetch_stream is not None else None
         self.prefetch_joined = False
@@ -161,7 +178,8 @@ class SharedLiveCache:
 
         self.map = ints(self.rows + 1)
         self.slots, self.last, self.free = (ints(capacity) for _ in range(3))
-        self.missing, self.origins, self.rank, self.selected = (ints(self.demand_rows) for _ in range(4))
+        self.missing, self.origins, self.selected = (ints(self.demand_rows) for _ in range(3))
+        self.rank = None if packed_rank else ints(self.demand_rows)
         self.keep = ints(capacity + self.demand_rows)
         if selector == "bucket":
             self.selector = BucketSelector(capacity, self.demand_rows, self.rows, device)
@@ -184,7 +202,7 @@ class SharedLiveCache:
             self.map, self.slots, self.last, self.free, self.missing, self.origins, self.rank,
             self.selected, self.keep, self.free_count,
             self.counters, *self.prefetch, *self.direct, *self.bypass, *self.promote,
-        ))
+        ) if t is not None)
         self.n = self.pending = 0
         self.reset()
 
@@ -250,19 +268,20 @@ class SharedLiveCache:
         n = ids.numel()
         grid = (triton.cdiv(n, 256),)
         resident_grid = (triton.cdiv(self.capacity, 256),)
-        register_demands[grid](ids, self.map, self.last, self.missing, self.origins,
-                               n, self.tick, self.rows, self.marker, 256)
         # When the entire batch fits, rank cannot change the selected set.
         use_rank = self.ranked and n > self.capacity
-        if use_rank:
+        register_demands[grid](ids, self.map, self.last, self.missing, self.origins,
+                               n, self.tick, self.rows, self.marker, self.packed_rank,
+                               self.packed_rank and use_rank, 256)
+        if use_rank and not self.packed_rank:
             self.rank.zero_()
             best_rank[grid](ids, self.map, self.rank, n, self.marker, 256)
         if self.selector is not None:
             self.selector.select(self, n, ranked=use_rank)
         else:
             admission_keys[(triton.cdiv(self.capacity + n, 256),)](
-                self.slots, self.last, self.missing, self.rank, self.keys,
-                n, self.tick, self.capacity, self.rows, use_rank, 256,
+                self.slots, self.last, self.missing, self.rank, self.map, self.keys,
+                n, self.tick, self.capacity, self.rows, use_rank, self.packed_rank, 256,
             )
             torch.topk(self.keys[:self.capacity + n], self.capacity, sorted=False,
                        out=(self.winner_keys, self.winners))

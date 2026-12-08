@@ -13,7 +13,7 @@ import torch
 from sglang.srt.layers.attention.keye_topk import shared_turn_gpu
 
 
-def run(device, selector):
+def run(device, selector, packed_rank):
     batch, topk, width, capacity = 2, 2048, 8, 64
     payload = torch.arange(256, dtype=torch.float32)[:, None, None].expand(-1, 1, 16).contiguous()
     host = (payload, payload + 512)
@@ -23,7 +23,7 @@ def run(device, selector):
                     for _ in range(2))
     for ranked in (False, True):
         cache = shared_turn_gpu.SharedLiveCache(host, capacity, batch, width, scratch,
-                                                ranked=ranked, selector=selector)
+                                                ranked=ranked, selector=selector, packed_rank=packed_rank)
         previous = {}
         for tick, current in enumerate((np.arange(64), np.arange(128), np.arange(64, 85), np.arange(155))):
             if tick == 3:
@@ -70,7 +70,7 @@ def run(device, selector):
             previous = expected
 
 
-def check_interleaved_layers(device, selector, prefetch_stream=None):
+def check_interleaved_layers(device, selector, packed_rank, prefetch_stream=None):
     capacity, topk, width = 2, 2048, 4
     payload = torch.arange(32, dtype=torch.float32).view(-1, 1, 1)
     scratch = tuple(torch.empty((2 * width + topk - capacity, 1, 1), device=device)
@@ -83,7 +83,7 @@ def check_interleaved_layers(device, selector, prefetch_stream=None):
             host = tuple(x.pin_memory() for x in host)
         caches.append(shared_turn_gpu.SharedLiveCache(
             host, capacity, 1, width, scratch, ranked=True, banks=owners, bank=layer % 2, selector=selector,
-            prefetch_stream=prefetch_stream,
+            prefetch_stream=prefetch_stream, packed_rank=packed_rank,
         ))
         hosts.append(host)
 
@@ -124,7 +124,7 @@ def check_interleaved_layers(device, selector, prefetch_stream=None):
     assert owners == [None, None]
 
 
-def check_prefetch_dependencies(selector):
+def check_prefetch_dependencies(selector, packed_rank):
     # Model a transfer that stays pending until a consumer waits on its
     # completion event. Copies run through the same Triton interpreter.
     pending, completed = [], []
@@ -167,11 +167,11 @@ def check_prefetch_dependencies(selector):
           patch.object(torch.cuda, "Event", Event),
           patch.object(torch.cuda, "stream", stream_context),
           patch.object(shared_turn_gpu.SharedLiveCache, "_copy", deferred_copy)):
-        check_interleaved_layers("cpu", selector, transfer)
+        check_interleaved_layers("cpu", selector, packed_rank, transfer)
     assert len(pending) == len(completed) == 3
 
 
-def check_stale_cutoff(device, selector):
+def check_stale_cutoff(device, selector, packed_rank):
     # With only one current demand, one stale entry is retained. The older
     # row has the larger ID, so a selector that truncates age chooses wrongly.
     values = torch.arange(1024, dtype=torch.float32)[:, None, None]
@@ -182,7 +182,7 @@ def check_stale_cutoff(device, selector):
     demand = torch.full((1, 2048), -1, dtype=torch.int32, device=device)
     for last, expected in (([40, 1], 111), ([1, 1], 900)):
         cache = shared_turn_gpu.SharedLiveCache(host, 2, 1, 4, scratch, ranked=True,
-                                                selector=selector)
+                                                selector=selector, packed_rank=packed_rank)
         old = torch.tensor([111, 900], dtype=torch.int32, device=device)
         for payload, resident in zip(host, cache.resident, strict=True):
             resident.copy_(payload[old.cpu()].to(device))
@@ -197,10 +197,10 @@ def check_stale_cutoff(device, selector):
         assert set(cache.slots.tolist()) == {52, expected}
 
 
-def check_bucket_random(device):
+def check_bucket_random(device, packed_rank):
     from types import SimpleNamespace
 
-    from sglang.srt.layers.attention.keye_topk.shared_admission_cut import BucketSelector
+    from sglang.srt.layers.attention.keye_topk.shared_admission_cut import PACKED_BASE, BucketSelector
 
     capacity, inputs, pool, marker = 64, 160, 4109, -18
     selector = BucketSelector(capacity, inputs, pool, device)
@@ -231,11 +231,13 @@ def check_bucket_random(device):
         ranked = trial % 2 == 0
         directory = np.full(pool + 1, -1, np.int32)
         directory[old[old_pos]] = old_pos
-        directory[missing[new_pos]] = marker - new_pos
+        directory[missing[new_pos]] = (
+            int(PACKED_BASE) + new_pos * 64 + ranks[new_pos] if packed_rank else marker - new_pos
+        )
         cache = SimpleNamespace(
             slots=put(old), last=put(last), missing=put(missing), rank=put(ranks),
             map=put(directory), keep=put(np.zeros(capacity + inputs, np.int32)),
-            tick=clock, capacity=capacity, rows=pool, marker=marker, ranked=ranked,
+            tick=clock, capacity=capacity, rows=pool, marker=marker, ranked=ranked, packed_rank=packed_rank,
         )
         selector.select(cache, inputs)
         old_keys = ((last[old_pos] * 128 + (last[old_pos] == clock) * 127) * pool
@@ -246,7 +248,7 @@ def check_bucket_random(device):
         np.testing.assert_array_equal(np.flatnonzero(cache.keep.cpu().numpy()), np.sort(positions[limit]))
 
 
-def replay_tape(device, path, steps, selector):
+def replay_tape(device, path, steps, selector, packed_rank):
     from horizonkv_mrc_rank_hysteresis import counter
     from horizonkv_mrc_replay import compile_native, read_shadow
 
@@ -263,7 +265,7 @@ def replay_tape(device, path, steps, selector):
             for arm in ("incumbent", "incumbent-rank-bin32"):
                 cache = shared_turn_gpu.SharedLiveCache(
                     host, 6144, 4, 512, scratch, ranked=(arm == "incumbent-rank-bin32"),
-                    selector=selector,
+                    selector=selector, packed_rank=packed_rank,
                 )
                 reference = truth(6144, arm)
                 for tick in range(min(steps, len(reference))):
@@ -291,6 +293,7 @@ if __name__ == "__main__":
     parser.add_argument("--tape", type=Path)
     parser.add_argument("--steps", type=int, default=4)
     parser.add_argument("--selector", choices=("topk", "bucket"), default="topk")
+    parser.add_argument("--packed-rank", action="store_true")
     parser.add_argument("--async-prefetch", action="store_true",
                         help="Also probe a separate prefetch stream")
     cfg = parser.parse_args()
@@ -299,18 +302,18 @@ if __name__ == "__main__":
 
     def check(device):
         if cfg.tape:
-            replay_tape(device, cfg.tape, cfg.steps, cfg.selector)
+            replay_tape(device, cfg.tape, cfg.steps, cfg.selector, cfg.packed_rank)
         else:
-            run(device, cfg.selector)
-            check_interleaved_layers(device, cfg.selector)
+            run(device, cfg.selector, cfg.packed_rank)
+            check_interleaved_layers(device, cfg.selector, cfg.packed_rank)
             if cfg.async_prefetch:
                 if device == "cpu":
-                    check_prefetch_dependencies(cfg.selector)
+                    check_prefetch_dependencies(cfg.selector, cfg.packed_rank)
                 else:
-                    check_interleaved_layers(device, cfg.selector, torch.cuda.Stream())
-            check_stale_cutoff(device, cfg.selector)
+                    check_interleaved_layers(device, cfg.selector, cfg.packed_rank, torch.cuda.Stream())
+            check_stale_cutoff(device, cfg.selector, cfg.packed_rank)
             if cfg.selector == "bucket":
-                check_bucket_random(device)
+                check_bucket_random(device, cfg.packed_rank)
 
     if os.getenv("TRITON_INTERPRET") == "1":
         torch.set_num_threads(1)

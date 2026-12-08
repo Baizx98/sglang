@@ -301,6 +301,7 @@ class HostLayer:
                     ranked=ranked, banks=banks, bank=bank,
                     selector=os.getenv("KEYE_HORIZON_SHARED_SELECTOR", "topk"),
                     prefetch_stream=prefetch_stream,
+                    packed_rank=os.getenv("KEYE_HORIZON_SHARED_PACKED_RANK") == "1",
                 )
             elif shared_staging is not None:
                 from .compact_turn_gpu import CompactLiveCache

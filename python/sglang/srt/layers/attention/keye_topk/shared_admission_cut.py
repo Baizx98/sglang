@@ -7,6 +7,12 @@ import triton.language as tl
 from .turn_gpu import group_cut
 
 
+# Bits 0–5 encode the maximum duplicate rank. Higher bits encode the
+# first lane that assigned the missing row. Nonnegative slots and ordinary
+# negative prefetch locations remain outside this range.
+PACKED_BASE = tl.constexpr(-1073741824)
+
+
 @triton.jit
 def candidate_rows(Slots, Missing, positions, N, CAP: tl.constexpr):
     resident = positions < CAP
@@ -17,13 +23,19 @@ def candidate_rows(Slots, Missing, positions, N, CAP: tl.constexpr):
 
 
 @triton.jit
-def priority_hist(Slots, Last, Missing, Rank, Groups, Counts, N, Tick,
-                  CAP: tl.constexpr, RANKED: tl.constexpr, NB: tl.constexpr,
+def priority_hist(Slots, Last, Missing, Rank, Map, Groups, Counts, N, Tick,
+                  CAP: tl.constexpr, RANKED: tl.constexpr, PACKED: tl.constexpr,
+                  NB: tl.constexpr,
                   BLOCK: tl.constexpr):
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     resident, row = candidate_rows(Slots, Missing, i, N, CAP)
     last = tl.load(Last + i, resident & (row >= 0), 0)
-    rank = tl.load(Rank + i - CAP, ~resident & (i < CAP + N), 0) if RANKED else 0
+    rank = 0
+    if RANKED:
+        if PACKED:
+            rank = tl.load(Map + row, ~resident & (row >= 0), 0) & 63
+        else:
+            rank = tl.load(Rank + i - CAP, ~resident & (i < CAP + N), 0)
     age = Tick - last
     group = tl.where(resident, tl.where(age == 0, 0, tl.minimum(age, NB - 65) + 64), 64 - rank)
     valid = row >= 0
@@ -46,7 +58,7 @@ def tie_hist(Slots, Missing, Groups, Cut, Counts, N, CAP: tl.constexpr,
 @triton.jit
 def cutoff_key(Map, Slots, Last, Groups, Cut, Count, RowCounts, Key,
                CAP: tl.constexpr, ROWS: tl.constexpr, MARKER: tl.constexpr,
-               NB: tl.constexpr, ID_BINS: tl.constexpr, RADIX: tl.constexpr,
+               PACKED: tl.constexpr, NB: tl.constexpr, ID_BINS: tl.constexpr, RADIX: tl.constexpr,
                PAD_CAP: tl.constexpr):
     cut = tl.load(Cut)
     quota = tl.load(Count)
@@ -79,7 +91,8 @@ def cutoff_key(Map, Slots, Last, Groups, Cut, Count, RowCounts, Key,
         row = bucket * RADIX + tl.arange(0, RADIX)
         entry = tl.load(Map + row, row < ROWS, -1)
         valid = (entry >= 0) | (entry <= MARKER)
-        candidate = tl.where(entry >= 0, entry, CAP + MARKER - entry)
+        missing = (entry - PACKED_BASE) >> 6 if PACKED else MARKER - entry
+        candidate = tl.where(entry >= 0, entry, CAP + missing)
         group = tl.load(Groups + candidate, valid, NB)
         matches = group == cut
         suffix = tl.sum(matches.to(tl.int32), axis=0) - tl.cumsum(matches.to(tl.int32), axis=0)
@@ -127,14 +140,14 @@ class BucketSelector:
         cap = cache.capacity
         grid = (triton.cdiv(cap + n, 256),)
         priority_hist[grid](cache.slots, cache.last, cache.missing, cache.rank,
-                            self.groups, self.counts, n, cache.tick, cap,
-                            cache.ranked if ranked is None else ranked,
+                            cache.map, self.groups, self.counts, n, cache.tick, cap,
+                            cache.ranked if ranked is None else ranked, cache.packed_rank,
                             self.BINS, 256)
         group_cut[(1,)](self.counts, self.cut, self.quota, self.unused, cap, self.BINS)
         tie_hist[grid](cache.slots, cache.missing, self.groups, self.cut, self.row_counts,
                        n, cap, self.BINS, self.RADIX, 256)
         cutoff_key[(1,)](cache.map, cache.slots, cache.last, self.groups, self.cut, self.quota,
-                         self.row_counts, self.key, cap, cache.rows, cache.marker, self.BINS,
-                         self.id_bins, self.RADIX, triton.next_power_of_2(cap), num_warps=8)
+                         self.row_counts, self.key, cap, cache.rows, cache.marker,
+                         cache.packed_rank, self.BINS, self.id_bins, self.RADIX, triton.next_power_of_2(cap), num_warps=8)
         keep_above[grid](cache.slots, cache.last, cache.missing, self.groups, self.cut, self.key,
                          cache.keep, n, cap, cache.rows, self.BINS, 256)
