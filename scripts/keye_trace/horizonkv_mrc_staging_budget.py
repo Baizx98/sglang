@@ -17,7 +17,7 @@ CAPACITIES = (*range(CAP, CURRENT + 1, 64), CAP + 10240)
 FIRST = 8
 
 
-def split_counts(tape, capacity, ranked):
+def split_counts(tape, capacity, rank_width=None, hit_order=None):
     """Count early relocation and delayed promotion with separate scratch.
 
     With delayed promotion, an unretained hit stays readable in its slot.
@@ -32,8 +32,14 @@ def split_counts(tape, capacity, ranked):
         prefetch = np.setdiff1d(prediction, resident, assume_unique=True)
         assist = np.isin(demand, prefetch, assume_unique=True)
         assert not (hit & assist).any()
-        order = np.lexsort((-demand, -((rank.astype(np.int32) - 1) // 32) if ranked
-                            else np.zeros_like(demand)))
+        bucket = (rank.astype(np.int32) - 1) // rank_width if rank_width else np.zeros_like(demand)
+        hit_priority = -hit.astype(np.int32)
+        keys = (-demand, -bucket)
+        if hit_order == "first":
+            keys = (*keys, hit_priority)
+        elif hit_order == "tie":
+            keys = (-demand, hit_priority, -bucket)
+        order = np.lexsort(keys)
         take = order[:capacity]
         bypass = order[capacity:]
         kept = demand[take]
@@ -90,7 +96,7 @@ def measure(native, path):
                                hits=int(counts[1]), prefetch=int(counts[2]), demand=int(counts[4]),
                                h2d=int(counts[2] + counts[4])))
             if cap == CAP and name != "incumbent":
-                split = np.asarray(list(split_counts(tape, cap, name == "rank-bin32")))
+                split = np.asarray(list(split_counts(tape, cap, 32 if name == "rank-bin32" else None)))
                 np.testing.assert_array_equal(split[:, :5], values[:, :5])
                 steady = split[FIRST:]
                 layout.append(dict(**identity, policy=name, persistent_rows=cap,

@@ -8,7 +8,7 @@
 enum Policy {
     Lru, Incumbent, Rank, Score, ScoreBridge, Lfu4, Lfu16,
     HashOrder, EarlyRow, RankIncumbent,
-    NativeAge1, NativeAge2, NativeAge4, NativeAge8, RecentTwo,
+    NativeAge1, NativeAge2, NativeAge4, NativeAge8, RecentTwo, IncumbentRank,
 };
 
 struct Decision {
@@ -86,6 +86,8 @@ extern "C" void replay_mrc(
                 signal[r] = rank[i];
             } else if (policy == RankIncumbent) {
                 signal[r] = 2 * (rank[i] / 32) + hit;
+            } else if (policy == IncumbentRank) {
+                signal[r] = 64 * hit + (rank[i] - 1) / 32;
             }
             last[r] = tick;
             if (!hit) {
