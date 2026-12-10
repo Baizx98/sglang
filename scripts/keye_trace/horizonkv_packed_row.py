@@ -19,6 +19,7 @@ PACKED_BYTES = 1600
 TILE = 64
 ESCAPE_START = 1536 + ELEMENTS // TILE
 ESCAPES = PACKED_BYTES - ESCAPE_START
+DIRECTORY_BLOCK = 64
 CAPACITIES = (2048, 4096)
 
 
@@ -142,9 +143,28 @@ def decode_cpu(data, directory, table):
     return words
 
 
+def block_directory(directory):
+    """Replace byte offsets with an aligned base and one raw-row bitmap per block."""
+    bases = (directory[::DIRECTORY_BLOCK] & ~1).copy()
+    raw = np.zeros(len(bases) * DIRECTORY_BLOCK, dtype=np.uint8)
+    raw[:len(directory)] = directory & 1
+    masks = np.packbits(raw, bitorder="little").view("<u8")
+    return bases, masks
+
+
+def expand_directory(bases, masks, rows):
+    raw = np.unpackbits(masks.view(np.uint8), bitorder="little").reshape(-1, DIRECTORY_BLOCK)
+    earlier = np.cumsum(raw, axis=1, dtype=np.int64) - raw
+    offset = (bases[:, None] + np.arange(DIRECTORY_BLOCK) * PACKED_BYTES
+              + earlier * (RAW_BYTES - PACKED_BYTES))
+    return (offset | raw).ravel()[:rows]
+
+
 def verify_all_bits(table):
     words = np.arange(65536,dtype=np.uint16).reshape(-1,ELEMENTS)
     blob, directory, _, _ = encode(words, table)
+    bases, masks = block_directory(directory)
+    np.testing.assert_array_equal(expand_directory(bases, masks, len(directory)), directory)
     np.testing.assert_array_equal(decode_cpu(blob, directory, table),words)
 
 
@@ -165,6 +185,8 @@ def workload(task):
     root,row,layer,steps,table=task
     words, demand, _, _ = load_case(root, row, layer, steps)
     payload,offset,size,escapes=encode(words,table)
+    bases, masks = block_directory(offset)
+    np.testing.assert_array_equal(expand_directory(bases, masks, len(offset)), offset)
     np.testing.assert_array_equal(decode_cpu(payload,offset,table),words)
     out=[]
     for c in CAPACITIES:
@@ -191,7 +213,8 @@ def workload(task):
                         misses=missing,raw_bytes=bytes_raw,record_bytes=bytes_rows,
                         first_misses=first_misses,first_record_bytes=first_record_bytes,
                         whole_64row_page_bytes=bytes_block, host_record_bytes=len(payload),
-                        host_directory_bytes=len(offset)*8))
+                        host_directory_bytes=offset.nbytes,
+                        block_directory_bytes=bases.nbytes + masks.nbytes))
     return out
 
 

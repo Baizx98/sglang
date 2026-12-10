@@ -18,25 +18,45 @@ from horizonkv_activation_cache import digest, export, save
 from horizonkv_admission_gpu import GPU, K, move_rows
 from horizonkv_host_kernels import HostPointer
 from horizonkv_packed_row import (
-    ESCAPES, ESCAPE_START, ELEMENTS, HEADS, HEAD_DIM, RAW_BYTES,
-    encode, load_case, load_prediction, read_capture,
+    DIRECTORY_BLOCK, ESCAPES, ESCAPE_START, ELEMENTS, HEADS, HEAD_DIM, PACKED_BYTES, RAW_BYTES,
+    block_directory, encode, expand_directory, load_case, load_prediction, read_capture,
 )
 from horizonkv_shared_prefix import Retain
 from sglang.srt.layers.attention.keye_dsa_sm80 import KeyeDSAWorkspace, keye_dsa_paged_attention
 
 SEED = 20261202
-MODES = ("raw-vector", "raw-row", "row-packed", "row-packed-same-hbm")
+MODES = ("raw-vector", "raw-row", "row-packed", "row-packed-same-hbm",
+         "row-packed-blocked", "row-packed-blocked-same-hbm")
+RECORD_BLOCK = tl.constexpr(DIRECTORY_BLOCK)
+RECORD_BYTES = tl.constexpr(PACKED_BYTES)
+RAW_EXTRA_BYTES = tl.constexpr(RAW_BYTES - PACKED_BYTES)
+
+
+@triton.jit
+def locate_record(Directory, RawMasks, source):
+    block = source // RECORD_BLOCK
+    lane = source % RECORD_BLOCK
+    base = tl.load(Directory + block)
+    mask = tl.load(RawMasks + block)
+    prior = mask & ((tl.full((), 1, tl.uint64) << lane) - 1)
+    lo = tl.extra.cuda.libdevice.popc(prior.to(tl.int32))
+    hi = tl.extra.cuda.libdevice.popc((prior >> 32).to(tl.int32))
+    start = base + lane * RECORD_BYTES + (lo + hi) * RAW_EXTRA_BYTES
+    return start | ((mask >> lane) & 1).to(tl.int64)
 
 
 @triton.jit
 def read_record(Blob, Directory, Table, Src, Dst, OutK, OutV, idx, PACKED:tl.constexpr,
-                ROW:tl.constexpr, REM:tl.constexpr, SIDE:tl.constexpr):
+                ROW:tl.constexpr, REM:tl.constexpr, SIDE:tl.constexpr, RawMasks=None):
     source = tl.load(Src + idx)
     dest = tl.load(Dst + idx)
     t = tl.arange(0,16)[:,None]
     i = tl.arange(0,64)[None,:]
     e = t*64+i
-    descriptor = tl.load(Directory + source) if PACKED else source.to(tl.int64)*(ROW*2)
+    if RawMasks is not None:
+        descriptor = locate_record(Directory, RawMasks, source)
+    else:
+        descriptor = tl.load(Directory + source) if PACKED else source.to(tl.int64)*(ROW*2)
     start = tl.multiple_of(descriptor & -2, 64)
     if PACKED and (descriptor & 1) == 0:
         base = tl.load(Blob + start + e).to(tl.uint16)
@@ -63,13 +83,13 @@ def read_record(Blob, Directory, Table, Src, Dst, OutK, OutV, idx, PACKED:tl.con
 @triton.jit(do_not_specialize=["N"])
 def sparse_records(Blob, Directory, Table, Src, Dst, OutK, OutV, N,
                    PACKED: tl.constexpr, ROW: tl.constexpr, REM: tl.constexpr,
-                   SIDE: tl.constexpr, BOUNDED: tl.constexpr):
+                   SIDE: tl.constexpr, BOUNDED: tl.constexpr, RawMasks=None):
     start = tl.program_id(0)
     if BOUNDED:
         for idx in range(start, N, tl.num_programs(0)):
-            read_record(Blob, Directory, Table, Src, Dst, OutK, OutV, idx, PACKED, ROW, REM, SIDE)
+            read_record(Blob, Directory, Table, Src, Dst, OutK, OutV, idx, PACKED, ROW, REM, SIDE, RawMasks)
     else:
-        read_record(Blob, Directory, Table, Src, Dst, OutK, OutV, start, PACKED, ROW, REM, SIDE)
+        read_record(Blob, Directory, Table, Src, Dst, OutK, OutV, start, PACKED, ROW, REM, SIDE, RawMasks)
 
 
 def pinned(x, bf16=False):
@@ -141,6 +161,10 @@ class Runner:
         self.k=pinned(np.ascontiguousarray(words[:,:512]),bf16=True)
         self.v=pinned(np.ascontiguousarray(words[:,512:]),bf16=True)
         self.offsets=torch.as_tensor(offsets,device="cuda")
+        bases, masks = block_directory(offsets)
+        np.testing.assert_array_equal(expand_directory(bases, masks, len(offsets)), offsets)
+        self.block_bases = torch.as_tensor(bases, device="cuda")
+        self.block_masks = torch.as_tensor(masks, device="cuda")
         self.table=torch.as_tensor(table,device="cuda")
         self.sizes=sizes
         self.kv=tuple(torch.empty((arena+len(current_ids),HEADS,HEAD_DIM),device="cuda",dtype=torch.bfloat16)
@@ -165,12 +189,15 @@ class Runner:
             move_rows[(triton.cdiv(n,8),)](self.k,self.v,k,v,src,dst,n,512,8)
         else:
             packed = mode.startswith("row-packed")
+            blocked = mode.startswith("row-packed-blocked")
             source = self.row if packed else self.raw
+            directory = self.block_bases if blocked else self.offsets
+            masks = self.block_masks if blocked else None
             limit = self.prefetch_ctas if speculative else 0
             ctas = min(n, limit) if limit else n
-            sparse_records[(ctas,)](source, self.offsets, self.table, src, dst, k, v, n,
+            sparse_records[(ctas,)](source, directory, self.table, src, dst, k, v, n,
                                    packed, ELEMENTS, ESCAPES, ESCAPE_START,
-                                   limit > 0, num_warps=4)
+                                   limit > 0, masks, num_warps=4)
 
     def run(self, steps, mode, attention, verify=False):
         outputs=[]
@@ -202,11 +229,11 @@ class Runner:
         return outputs
 
 
-def verify_all(engine, steps, matched):
+def verify_all(engine, plans):
+    steps = plans["raw-vector"]
     reference=engine.run(steps,"raw-vector",True,True)
     for mode in MODES[1:]:
-        plan = matched if mode == "row-packed-same-hbm" else steps
-        candidate=engine.run(plan,mode,True,True)
+        candidate=engine.run(plans[mode],mode,True,True)
         for a,b in zip(reference,candidate,strict=True):
             if isinstance(a,tuple):
                 assert all(torch.equal(x.view(torch.int16),y.view(torch.int16)) for x,y in zip(a,b,strict=True))
@@ -216,10 +243,10 @@ def verify_all(engine, steps, matched):
     return len(steps)
 
 
-def timings(engine, steps, matched, cfg, random):
+def timings(engine, plans, cfg, random):
     graphs={}
     for name in MODES:
-        plan = matched if name == "row-packed-same-hbm" else steps
+        plan = plans[name]
         for attention in (False,True):
             engine.run(plan,name,attention)
             graph=torch.cuda.CUDAGraph()
@@ -289,6 +316,9 @@ def main():
     if cfg.prefetch_ctas < 0 or (cfg.prefetch_ctas and not cfg.prefetch_width):
         p.error("--prefetch-ctas must be nonnegative and requires prefetch when positive")
     assert os.environ.get("CUDA_VISIBLE_DEVICES")==GPU and torch.cuda.device_count()==1
+    from horizonkv_compact_gpu_replay import require_exclusive_device
+
+    require_exclusive_device()
     torch.set_num_threads(2)
     random=np.random.default_rng(SEED)
     rows,_,steps=read_capture(cfg.capture)
@@ -325,43 +355,50 @@ def main():
                 engine = Runner(np.concatenate([p[0] for p in cases]), tables[f"layer{layer:02}"],
                                 arena, current_ids, cfg.prefetch_mode if cfg.prefetch_width else None,
                                 cfg.prefetch_ctas)
-                directory_bytes = engine.offsets.nbytes + engine.table.nbytes
-                directory_rows = math.ceil(directory_bytes / RAW_BYTES)
+                directories = {
+                    "row-packed": engine.offsets.nbytes + engine.table.nbytes,
+                    "row-packed-blocked": engine.block_bases.nbytes + engine.block_masks.nbytes
+                    + engine.table.nbytes,
+                }
                 for c in cfg.caps:
                     capacity = c * len(records)
-                    assert directory_rows < capacity
                     plan = schedule(d, q, topk, offsets, capacity, arena, predicted, scores)
-                    matched = schedule(d, q, topk, offsets, capacity-directory_rows, arena,
-                                       predicted, scores)
-                    checked = verify_all(engine, plan, matched)
-                    ids = np.concatenate([s.src.cpu().numpy() for s in plan])
-                    predicted_ids = np.concatenate([s.prefetch_src.cpu().numpy() for s in plan])
-                    matched_ids = np.concatenate([s.src.cpu().numpy() for s in matched])
-                    matched_predictions = np.concatenate([s.prefetch_src.cpu().numpy() for s in matched])
-                    pref_consumed = sum(s.consumed_prefetch for s in plan)
-                    matched_consumed = sum(s.consumed_prefetch for s in matched)
-                    for mode, attn, repeat, us, tail_us in timings(engine, plan, matched, cfg, random):
-                        equal_hbm = mode == "row-packed-same-hbm"
-                        packed = mode.startswith("row-packed")
-                        transferred = matched_ids if equal_hbm else ids
-                        pref = matched_predictions if equal_hbm else predicted_ids
-                        used = matched_consumed if equal_hbm else pref_consumed
-                        n = int(engine.sizes[transferred].sum()) if packed else len(transferred)*RAW_BYTES
-                        prefetch_bytes = int(engine.sizes[pref].sum()) if packed else len(pref)*RAW_BYTES
+                    plans = dict.fromkeys(MODES, plan)
+                    charged = dict.fromkeys(MODES, 0)
+                    for layout, byte_count in directories.items():
+                        charge = math.ceil(byte_count / RAW_BYTES)
+                        assert charge < capacity
+                        mode = f"{layout}-same-hbm"
+                        plans[mode] = schedule(d, q, topk, offsets, capacity-charge, arena,
+                                               predicted, scores)
+                        charged[mode] = charge
+                    checked = verify_all(engine, plans)
+                    traffic = {}
+                    for mode, series in plans.items():
+                        transferred = np.concatenate([s.src.cpu().numpy() for s in series])
+                        pref = np.concatenate([s.prefetch_src.cpu().numpy() for s in series])
+                        used = sum(s.consumed_prefetch for s in series)
+                        sizes = engine.sizes if mode.startswith("row-packed") else None
+                        n = int(sizes[transferred].sum()) if sizes is not None else len(transferred)*RAW_BYTES
+                        prefetch_bytes = int(sizes[pref].sum()) if sizes is not None else len(pref)*RAW_BYTES
+                        traffic[mode] = len(transferred), len(pref), used, n, prefetch_bytes
+                    for mode, attn, repeat, us, tail_us in timings(engine, plans, cfg, random):
+                        logical_misses, prefetch_misses, used, n, prefetch_bytes = traffic[mode]
                         data.append(dict(unit=unit,datasets="+".join(sorted({r['dataset'] for r in records})),
                                          layer=layer,batch=len(records),capacity_per_request=c,
                                          steps=len(plan),verified_steps=checked,mode=mode,with_attention=attn,
-                                         repeat=repeat,logical_misses=len(transferred),
+                                         repeat=repeat,logical_misses=logical_misses,
                                          host_record_bytes=n+prefetch_bytes,elapsed_us=us,
                                          tail_elapsed_us=tail_us,
-                                         resident_rows=capacity-directory_rows if equal_hbm else capacity,
-                                         directory_bytes=directory_bytes if packed else 0,
+                                         resident_rows=capacity-charged[mode],
+                                         directory_bytes=directories.get(mode.removesuffix("-same-hbm"), 0),
                                          prefetch_width=cfg.prefetch_width, demand_bytes=n,
                                          prefetch_bytes=prefetch_bytes,
-                                         prefetch_misses=len(pref), prefetch_used=used))
+                                         prefetch_misses=prefetch_misses, prefetch_used=used))
                 del engine
                 gc.collect()
             print(unit,flush=True)
+            require_exclusive_device()
     export(cfg.out/"gpu-record-timings.csv",data)
     save(cfg.out/"manifest.json",dict(capture=str(cfg.capture.resolve()),cuda=torch.version.cuda,
          torch=str(torch.__version__),triton=triton.__version__,seed=SEED,gpu=GPU,
