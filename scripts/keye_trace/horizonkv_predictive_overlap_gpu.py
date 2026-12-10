@@ -144,11 +144,12 @@ class ResidentSeed:
     def __init__(self, cache, data, host):
         self.cache = cache
         ids = []
-        for r, rid in enumerate(data.frame["request_ids"]):
-            preceding = max(data.prior[rid], key=lambda x: x[0])[1]
+        requests = data.frame["request_ids"]
+        lengths = data.lengths.tolist()
+        for r, (rid, length) in enumerate(zip(requests, lengths, strict=True)):
             per_request = cache.capacity // data.batch + int(r < cache.capacity % data.batch)
-            ids.extend(int(i) + r * data.maxlen for i in preceding[:per_request]
-                       if 0 <= int(i) < int(data.lengths[r]) - 1)
+            preceding = max(data.prior[rid], key=lambda x: x[0])[1][:per_request].tolist()
+            ids.extend(i + r * data.maxlen for i in preceding if 0 <= i < length - 1)
         assert len(set(ids)) == len(ids)
         indices = torch.tensor(ids, dtype=torch.int64)
         self.rows = indices.cuda()
