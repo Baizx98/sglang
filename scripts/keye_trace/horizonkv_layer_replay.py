@@ -50,7 +50,7 @@ def load_layer(config, layer_id):
     with torch.device("cuda"):
         layer = KeyeTopKMaskMoeDecoderLayer(config, layer_id=layer_id)
     prefix = f"model.layers.{layer_id}."
-    owner = SimpleNamespace(config=config, _cached_params_dict={
+    owner = SimpleNamespace(config=config, start_layer=layer_id, end_layer=layer_id + 1, _cached_params_dict={
         prefix + name: param for name, param in layer.named_parameters()})
     index = json.loads((MODEL / "model.safetensors.index.json").read_text())["weight_map"]
     names = [name for name in index if name.startswith(prefix)]
@@ -241,9 +241,12 @@ class ReplayLayer:
         end.record()
         self.stage_events.append((name, start, end))
 
-    def forward(self, hidden=None, residual=None):
+    def forward(self, hidden=None, residual=None, *, on_input=None, get_candidates=None, shared=None):
         from horizonkv_host_kernels import gather, write_current, update_prefetched_current
-        from sglang.srt.layers.attention.keye_topk.ampere_indexer import keye_indexer_score_paged
+        from sglang.srt.layers.attention.keye_topk.ampere_indexer import (
+            keye_indexer_score_candidates,
+            keye_indexer_score_paged,
+        )
         from sglang.srt.layers.attention.keye_dsa_sm80 import keye_dsa_paged_attention
         from sglang.srt.layers.attention.nsa.transform_index import transform_index_page_table_decode
 
@@ -257,6 +260,8 @@ class ReplayLayer:
             else:
                 h, residual = layer.input_layernorm(h, residual)
         self.last_attention_input = h
+        if on_input is not None:
+            on_input(h)
         with self.span("qkv_projection"):
             qkv, _ = attn.qkv_proj(h)
             q, k, v = qkv.split([attn.q_size, attn.kv_size, attn.kv_size], dim=-1)
@@ -267,9 +272,15 @@ class ReplayLayer:
         with self.span("indexer_query_prepare"):
             iq, ik, weights = attn.sa_indexer._get_q_k_w_bf16(h, data.positions, False)
             data.index.index_copy_(0, data.current, ik)
+        candidates = get_candidates() if get_candidates is not None else None
         with self.span("indexer_score"):
             if self.fixed_topk is not None:
                 scores = None
+            elif candidates is not None:
+                scores = keye_indexer_score_candidates(
+                    iq, data.index, data.page_table, candidates, weights, data.lengths,
+                    attn.sa_indexer.softmax_scale,
+                )
             elif self.mode == "echo":
                 from horizonkv_host_kernels import score_prefetch
                 scores = score_prefetch(iq, data.index, data.page_table, weights,
@@ -281,16 +292,30 @@ class ReplayLayer:
                 scores = keye_indexer_score_paged(iq, data.index, data.page_table,
                                                  weights, data.lengths, attn.sa_indexer.softmax_scale)
         with self.span("indexer_topk"):
-            indices = self.fixed_topk if self.fixed_topk is not None else attn.sa_indexer._topk_sm80(scores, data.lengths)
+            if candidates is not None:
+                local = attn.sa_indexer._topk_sm80(scores, data.lengths.clamp_max(candidates.shape[1]))
+                indices = candidates.gather(1, local.clamp_min(0).long()).masked_fill(local < 0, -1)
+            else:
+                indices = self.fixed_topk if self.fixed_topk is not None else attn.sa_indexer._topk_sm80(scores, data.lengths)
         self.last_topk = indices
         with self.span("kv_writeback"):
             targetk, targetv = (self.k, self.v) if self.k is not None else (self.hostk, self.hostv)
+            if shared is not None:
+                shared.invalidate(data.current)
             write_current(targetk, targetv, k, v, data.lengths, data.maxlen)
             if self.mode == "no-io":
                 update_prefetched_current(self.prefmap, self.prefk, self.prefv,
                                            k, v, data.lengths, data.maxlen, self.topk)
+        scratch = None
         with self.span("kv_resolve_gather"):
-            if self.mode == "h-native":
+            if shared is not None:
+                physical = transform_index_page_table_decode(
+                    page_table=data.page_table, topk_indices=indices, page_size=1
+                )
+                slots = shared.cache.stage(physical.contiguous())
+                cachek, cachev = shared.cache.resident
+                scratch = shared.cache.scratch
+            elif self.mode == "h-native":
                 slots = transform_index_page_table_decode(page_table=data.page_table,
                                                           topk_indices=indices, page_size=1)
                 cachek, cachev = self.k, self.v
@@ -315,8 +340,11 @@ class ReplayLayer:
             output = keye_dsa_paged_attention(q.view(self.batch, self.q_heads, 128), cachek,
                                               cachev, slots, num_q_heads=self.q_heads, head_dim=128,
                                               sm_scale=attn.scaling, is_decode=True,
-                                              workspace=self.workspace)
+                                              workspace=self.workspace, scratch_kv=scratch)
         self.last_attention_output = output
+        if shared is not None:
+            with self.span("kv_promote"):
+                shared.cache.finish()
         with self.span("output_projection"):
             h, _ = attn.o_proj(output)
         # Local TP-rank replay injects the true reduced O input; no communication

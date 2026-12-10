@@ -1,0 +1,304 @@
+"""Time a real two-layer §4.2 producer and a shared-cache target on one GPU."""
+
+import argparse
+from contextlib import nullcontext
+from pathlib import Path
+import subprocess
+
+import numpy as np
+import torch
+import triton
+import triton.language as tl
+
+from horizonkv_activation_cache import digest, export, save
+from horizonkv_compact_gpu_replay import GPU, require_exclusive_device
+from horizonkv_layer_replay import ReplayData, ReplayLayer, graph_measure, initialize, load_layer, read_frames
+from horizonkv_packed_row import (
+    ELEMENTS, ESCAPES, ESCAPE_START, bf16_words, block_directory, encode, expand_directory,
+)
+from horizonkv_packed_row_gpu import read_record
+from run_horizonkv_turn_live import L40S
+from sglang.srt.layers.attention.keye_topk.ampere_indexer import keye_indexer_score_paged
+from sglang.srt.layers.attention.keye_topk.shared_turn_gpu import SharedLiveCache
+from sglang.srt.layers.attention.keye_topk.turn_gpu import PinnedPointer, invalidate
+from sglang.srt.layers.attention.nsa.transform_index import transform_index_page_table_decode
+
+
+CAPACITY = 6144
+WIDTH = 512
+MODES = ("serial", "async", "async-late-join", "async-pooled-512", "async-pooled-1024",
+         "ready-late-join")
+PACKED_MODES = ("async-packed", "ready-packed")
+
+
+@triton.jit
+def copy_blocked_history(Blob, Bases, Masks, Table, RawK, RawV, Lengths, Src, Dst, K, V,
+                         N, MAXLEN: tl.constexpr, ROW: tl.constexpr,
+                         REM: tl.constexpr, SIDE: tl.constexpr):
+    for index in range(tl.program_id(0), N, tl.num_programs(0)):
+        row = tl.load(Src + index)
+        if row >= 0:
+            if row % MAXLEN == tl.load(Lengths + row // MAXLEN) - 1:
+                # The live token was just written. The sealed history does
+                # not contain its KV for the replayed target hidden state.
+                dest = tl.load(Dst + index)
+                dim = tl.arange(0, ROW // 2)
+                tl.store(K + dest * (ROW // 2) + dim, tl.load(RawK + row * (ROW // 2) + dim))
+                tl.store(V + dest * (ROW // 2) + dim, tl.load(RawV + row * (ROW // 2) + dim))
+            else:
+                read_record(Blob, Bases, Table, Src, Dst, K, V, index, True, ROW, REM, SIDE, Masks)
+
+
+class PackedHistory:
+    def __init__(self, data, table):
+        words = np.concatenate([bf16_words(x).reshape(-1, ELEMENTS // 2)
+                                for x in (data.hostk, data.hostv)], axis=1)
+        blob, directory, self.sizes, _ = encode(words, table)
+        bases, masks = block_directory(directory)
+        np.testing.assert_array_equal(expand_directory(bases, masks, len(directory)), directory)
+        self.source = PinnedPointer(torch.from_numpy(blob).pin_memory())
+        self.bases, self.masks, self.table = (torch.as_tensor(x, device="cuda")
+                                              for x in (bases, masks, table))
+        self.bytes = self.bases.nbytes + self.masks.nbytes + self.table.nbytes
+        self.lengths = data.lengths
+        self.maxlen = data.maxlen
+        for row in data.current.tolist():
+            self.sizes[row] = 2048
+
+    def copy(self, raw, dest, plan, size, prefetch):
+        ctas = min(size, 84 if prefetch else 336)
+        copy_blocked_history[(ctas,)](
+            self.source, self.bases, self.masks, self.table, *raw, self.lengths,
+            *plan, *dest, size, self.maxlen, ELEMENTS, ESCAPES, ESCAPE_START, num_warps=4
+        )
+
+
+class PackedCache(SharedLiveCache):
+    def __init__(self, *args, history, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.history = history
+
+    def _copy(self, source, dest, plan, size):
+        if source is self.host:
+            self.history.copy(source, dest, plan, size, prefetch=dest is self.prefetch_bank)
+        else:
+            super()._copy(source, dest, plan, size)
+
+
+class Pair:
+    def __init__(self, source, target, candidate_width, mode, history=None):
+        self.source, self.target = source, target
+        self.width = candidate_width
+        self.mode = mode
+        self.late_join = mode not in ("serial", "async")
+        self.pooled = int(mode.rsplit("-", 1)[-1]) if mode.startswith("async-pooled-") else 0
+        data = target.data
+        assert data.batch == 4
+        host = tuple(x.flatten(0, 1) for x in (data.hostk, data.hostv))
+        scratch_rows = data.batch * (2048 + WIDTH) - CAPACITY
+        scratch = tuple(torch.empty((scratch_rows, 4, 128), device="cuda", dtype=torch.bfloat16)
+                        for _ in range(2))
+        self.prediction_stream = None if mode == "serial" else torch.cuda.Stream()
+        self.copy_stream = torch.cuda.Stream()
+        self.published = torch.cuda.Event()
+        cache = dict(ranked=False, selector="bucket", prefetch_stream=self.copy_stream, packed_rank=True)
+        shape = (host, CAPACITY, data.batch, WIDTH, scratch)
+        self.cache = PackedCache(*shape, history=history, **cache) if history is not None else SharedLiveCache(*shape, **cache)
+        seed = []
+        for r, rid in enumerate(data.frame["request_ids"]):
+            preceding = max(data.prior[rid], key=lambda x: x[0])[1]
+            # A common starting state from each request's last actual demand.
+            seed.extend((int(i) + r * data.maxlen) for i in preceding[:CAPACITY // data.batch]
+                        if 0 <= int(i) < int(data.lengths[r]) - 1)
+        assert len(set(seed)) == len(seed)
+        self.initial = torch.tensor(seed, device="cuda", dtype=torch.int64)
+        self.slots = torch.arange(len(seed), device="cuda", dtype=torch.int32)
+        self.payload = tuple(x[torch.tensor(seed)].cuda() for x in host)
+        self.frozen = self.predict(source.last_attention_input) if mode.startswith("ready-") else None
+        self.timeline = None
+
+    def reset(self):
+        self.source.reset()
+        self.target.reset()
+        self.cache.reset()
+        self.cache.map.index_copy_(0, self.initial, self.slots)
+        self.cache.slots[:len(self.initial)].copy_(self.initial)
+        self.cache.last[:len(self.initial)].fill_(-1)
+        for resident, initial in zip(self.cache.resident, self.payload, strict=True):
+            resident[:len(self.initial)].copy_(initial)
+
+    def predict(self, previous_hidden):
+        data = self.target.data
+        indexer = self.target.layer.self_attn.sa_indexer
+        q, _, gates = indexer._get_q_k_w_bf16(previous_hidden, data.positions, False)
+        length = data.lengths - 1
+        scores = keye_indexer_score_paged(
+            q, data.index, data.page_table, gates, length, indexer.softmax_scale
+        )
+        history = indexer._topk_with_lengths(scores, length, self.width - 1)
+        return torch.cat((length[:, None], history), dim=1)
+
+    def issue(self, h):
+        profile = self.source.record_stages
+        main = torch.cuda.current_stream()
+        if self.prediction_stream is not None:
+            self.prediction_stream.wait_stream(main)
+        if profile:
+            self.timeline = {name: torch.cuda.Event(enable_timing=True, external=True)
+                             for name in ("prefetch_begin", "prefetch_end", "join_begin", "join_end")}
+            self.cache.phase_events = self.timeline
+        else:
+            self.cache.phase_events = None
+        context = torch.cuda.stream(self.prediction_stream) if self.prediction_stream else nullcontext()
+        with context:
+            with self.source.span("predict_target"):
+                self.indices = self.predict(h) if self.frozen is None else self.frozen
+            with self.source.span("prepare_prefetch"):
+                data = self.target.data
+                history = self.indices[:, 1:] if self.pooled else self.indices[:, 1:WIDTH + 1]
+                physical = transform_index_page_table_decode(
+                    page_table=data.page_table, topk_indices=history.contiguous(), page_size=1
+                )
+                if self.pooled:
+                    ranked = physical.T.contiguous().view(-1)
+                    lane = torch.arange(ranked.numel(), device="cuda", dtype=torch.int32)
+                    valid = (ranked >= 0) & (self.cache.map[ranked.clamp_min(0).long()] < 0)
+                    priority, selected = torch.topk(
+                        torch.where(valid, -lane, -ranked.numel()), self.pooled, sorted=False
+                    )
+                    physical = ranked[selected].masked_fill(priority == -ranked.numel(), -1)
+                self.cache.issue(physical.contiguous())
+            self.published.record()
+
+    def candidates(self):
+        with self.target.span("candidate_wait"):
+            torch.cuda.current_stream().wait_event(self.published)
+        return self.indices
+
+    def invalidate(self, current):
+        if self.late_join:
+            # The predictor scans history lengths (current position excluded),
+            # and the replay page tables use disjoint request-local ranges.
+            # The GPU's current-row host writes cannot alias a prefetch.
+            invalidate[(triton.cdiv(current.numel(), 256),)](
+                current, self.cache.map, self.cache.slots, current.numel(), 256
+            )
+        else:
+            with self.target.span("early_prefetch_join"):
+                self.cache.invalidate(current)
+
+    def run(self):
+        h, residual = self.source.forward(on_input=self.issue)
+        result = self.target.forward(h, residual, get_candidates=self.candidates, shared=self)
+        if self.target.record_stages:
+            for label, a, b in (
+                ("prefetch_stream", "prefetch_begin", "prefetch_end"),
+                ("late_prefetch_join", "join_begin", "join_end"),
+            ):
+                self.target.stage_events.append((label, self.timeline[a], self.timeline[b]))
+        return result
+
+@torch.inference_mode()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--capture", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--wave", type=int, default=0)
+    parser.add_argument("--layer", type=int, default=12)
+    parser.add_argument("--width", type=int, choices=(3072, 8192), default=3072)
+    parser.add_argument("--repeats", type=int, default=11)
+    parser.add_argument("--min-step", type=int, default=8)
+    parser.add_argument("--modes", nargs="+", choices=(*MODES, *PACKED_MODES), default=MODES)
+    parser.add_argument("--tables", type=Path, help="BF16 exponent tables for compressed modes")
+    parser.add_argument("--functional", action="store_true", help="Verify eager and graph behavior on L40S")
+    args = parser.parse_args()
+    if any(mode in PACKED_MODES for mode in args.modes) and args.tables is None:
+        parser.error("Compressed modes require --tables")
+    if not args.functional:
+        require_exclusive_device()
+    config = initialize()
+    device_uuid = L40S if args.functional else GPU
+    if str(torch.cuda.get_device_properties(0).uuid) != device_uuid.removeprefix("GPU-"):
+        raise RuntimeError(f"Requested verification device {device_uuid} is not active")
+    args.out.mkdir(parents=True, exist_ok=True)
+    layers = (args.layer - 1, args.layer)
+    frames = [read_frames(args.capture, args.wave, layer) for layer in layers]
+    a, b = next((a, b) for a, b in zip(*frames, strict=True)
+                if len(a["request_ids"]) == 4 and min(a["steps"]) >= args.min_step)
+    assert a["request_ids"] == b["request_ids"] and a["steps"] == b["steps"]
+    source_data, target_data = (ReplayData(args.capture, stream, frame)
+                                for stream, frame in zip(frames, (a, b), strict=True))
+    source = ReplayLayer(load_layer(config, layers[0]), source_data, "h-native")
+    source.fixed_topk = a["topk"].cuda()
+    target = ReplayLayer(load_layer(config, layers[1]), target_data, "shared")
+    source.reset()
+    source.forward()
+    packed = None if args.tables is None else PackedHistory(
+        target_data, np.load(args.tables)[f"layer{args.layer:02d}"]
+    )
+    output, indices, candidates = None, None, None
+    rows, phases = [], []
+    for mode in args.modes:
+        if not args.functional:
+            require_exclusive_device()
+        print(mode, source_data.lengths.tolist(), a["steps"], flush=True)
+        history = packed if mode in PACKED_MODES else None
+        engine = Pair(source, target, args.width, mode, history)
+        if args.functional:
+            engine.reset()
+            engine.run()
+            torch.cuda.synchronize()
+            engine.reset()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = engine.run()
+            engine.reset()
+            graph.replay()
+            torch.cuda.synchronize()
+            measured = {"elapsed_us": [None], "probe_component_spans": []}
+            results = tuple(x.clone() for x in captured)
+        else:
+            measured, results = graph_measure(
+                engine.run, engine.reset, (source, target), repeats=args.repeats
+            )
+        engine.reset()
+        engine.run()
+        torch.cuda.synchronize()
+        if output is None:
+            output, indices, candidates = results, target.last_topk.clone(), engine.indices.clone()
+        else:
+            assert all(torch.equal(x, y) for x, y in zip(output, results, strict=True))
+            assert torch.equal(indices, target.last_topk) and torch.equal(candidates, engine.indices)
+        pf = engine.cache.prefetch[0][:(engine.pooled or 4 * WIDTH)].cpu().numpy()
+        demand = np.concatenate([plan[0][:4 * 2048].cpu().numpy()
+                                 for plan in (engine.cache.direct, engine.cache.bypass)])
+        pf, demand = pf[pf >= 0], demand[demand >= 0]
+        pb = len(pf) * 2048 if history is None else int(history.sizes[pf].sum())
+        db = len(demand) * 2048 if history is None else int(history.sizes[demand].sum())
+        for trial, time in enumerate(measured["elapsed_us"]):
+            rows.append(dict(mode=mode, trial=trial, elapsed_us=time, prefetched_rows=len(pf),
+                             demand_rows=len(demand), prefetch_bytes=pb, demand_bytes=db,
+                             codec_metadata_bytes=0 if history is None else history.bytes))
+        phases.extend(dict(mode=mode, **r) for r in measured["probe_component_spans"])
+        del engine
+    if args.functional:
+        export(args.out / "gpu-functional.csv", rows)
+    else:
+        require_exclusive_device()
+        export(args.out / "gpu-timings.csv", rows)
+        export(args.out / "gpu-phases.csv", phases)
+    save(args.out / "run.json", dict(
+        manifest_sha256=digest(args.capture / "fixtures/manifest_rank00.jsonl"),
+        commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+        gpu_uuid=device_uuid, cuda=torch.version.cuda, torch=str(torch.__version__),
+        layers=layers, wave=args.wave, steps=a["steps"], context=target_data.lengths.tolist(),
+        candidate_width=args.width, persistent_rows=CAPACITY, row_bytes=2048,
+        working_kv_bytes=(2048 + WIDTH) * 4 * 2048,
+        table_sha256=None if args.tables is None else digest(args.tables),
+        functional_only=args.functional,
+        scope="Source compute uses captured native selection, target projects and reranks real candidates.",
+    ))
+
+
+if __name__ == "__main__":
+    main()
