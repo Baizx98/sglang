@@ -29,8 +29,10 @@ CAPACITY = 6144
 WIDTH = 512
 MODES = ("serial", "async", "async-late-join", "async-pooled-512", "async-pooled-1024",
          "ready-late-join")
-PACKED_MODES = ("async-packed", "ready-packed", "async-packed-pooled-512", "async-packed-compact")
-COMPACT_MODES = ("async-raw-compact", "async-packed-compact", "async-raw-compact-rebate")
+PACKED_MODES = ("async-packed", "ready-packed", "async-packed-pooled-512",
+                "async-packed-compact", "ready-packed-compact")
+COMPACT_MODES = ("async-raw-compact", "async-packed-compact", "async-raw-compact-rebate",
+                 "ready-raw-compact", "ready-packed-compact")
 PREFIX_MODES = ("async-pooled-512-prefix", "async-packed-pooled-512")
 POOLED_BUDGET = {"async-pooled-512": 512, "async-pooled-1024": 1024,
                  **dict.fromkeys(PREFIX_MODES, 512)}
@@ -281,7 +283,8 @@ def main():
     parser.add_argument("--repeats", type=int, default=11)
     parser.add_argument("--min-step", type=int, default=8)
     parser.add_argument("--modes", nargs="+", choices=(*MODES, *PACKED_MODES,
-                        "async-raw-compact", "async-raw-compact-rebate", "async-pooled-512-prefix"),
+                        "async-raw-compact", "async-raw-compact-rebate", "ready-raw-compact",
+                        "async-pooled-512-prefix"),
                         default=MODES)
     parser.add_argument("--tables", type=Path, help="BF16 exponent tables for compressed modes")
     parser.add_argument("--functional", action="store_true", help="Verify eager and graph behavior on L40S")
