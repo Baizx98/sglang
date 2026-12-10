@@ -1518,7 +1518,7 @@ class KeyeIndexer(MultiPlatformOp):
         forward_batch: ForwardBatch,
         layer_id: int,
     ) -> Optional[torch.Tensor]:
-        """Synchronously build lookahead candidates and exactly rescore them."""
+        """Rescore candidates, building them here when no producer supplied them."""
         if (
             not _use_sm80_dsa
             or not _rescore_enabled()
@@ -1552,33 +1552,16 @@ class KeyeIndexer(MultiPlatformOp):
             keye_indexer_score_paged,
         )
 
-        # Candidate generation intentionally uses only historical target-layer K.
-        lookahead_query, _, lookahead_weights = self._get_q_k_w_bf16(
-            previous_x, positions, enable_dual_stream=False
-        )
-        lookahead_scores = keye_indexer_score_paged(
-            lookahead_query,
-            key_cache,
-            page_table,
-            lookahead_weights,
-            torch.clamp(seqlens - 1, min=0),
-            self.softmax_scale,
-        )
-        history_lengths = torch.clamp(seqlens - 1, min=0)
-        history_indices = self._topk_with_lengths(
-            lookahead_scores, history_lengths, candidate_k - 1
-        )
-        self_indices = (seqlens - 1).to(torch.int32).unsqueeze(1)
-        candidate_indices = torch.cat((self_indices, history_indices), dim=1)
+        prepared = getattr(forward_batch, "_horizon_prepared_candidates", None)
+        early = None if prepared is None else prepared.pop(layer_id, None)
+        if early is None:
+            from .agent_trace import predict
+            from .deadline_trace import record_cross_layer_candidate_ready
 
-        # Measure candidate-ready -> target attention separately from the
-        # previous-step same-layer deadline. This adds events only when the
-        # explicit deadline trace environment is enabled.
-        from sglang.srt.layers.attention.keye_topk.deadline_trace import (
-            record_cross_layer_candidate_ready,
-        )
-
-        record_cross_layer_candidate_ready(forward_batch, layer_id)
+            candidate_indices = predict(
+                self, previous_x, positions, forward_batch, layer_id, candidate_k=candidate_k
+            )
+            record_cross_layer_candidate_ready(forward_batch, layer_id)
 
         # Only exact current-layer K is allowed to mutate the canonical cache.
         exact_query, exact_key, exact_weights = self._get_q_k_w_bf16(
@@ -1588,6 +1571,11 @@ class KeyeIndexer(MultiPlatformOp):
         if loc.dtype != torch.long:
             loc = loc.to(dtype=torch.long)
         pool.set_index_k_bf16_buffer(layer_id, loc, exact_key)
+
+        if early is not None:
+            # Exact current K is disjoint from the historical pages read by
+            # the prediction, so projection and publication can precede the wait.
+            candidate_indices = early.consume(forward_batch, layer_id)
 
         candidate_scores = keye_indexer_score_candidates(
             exact_query,

@@ -16,7 +16,7 @@ _offsets = {}
 _CHUNK_STEPS = 32
 
 
-def predict(indexer, previous_x, positions, batch, layer, projection=None):
+def predict(indexer, previous_x, positions, batch, layer, projection=None, candidate_k=3072):
     """Rank historical rows with the target indexer and reserve current slot."""
     metadata = batch.attn_backend.get_indexer_metadata(layer, batch)
     history = (metadata.get_seqlens_int32() - 1).clamp_min(0)
@@ -29,7 +29,7 @@ def predict(indexer, previous_x, positions, batch, layer, projection=None):
     scores = keye_indexer_score_paged(
         query, keys, pages, weights, history, indexer.softmax_scale
     )
-    older = indexer._topk_with_lengths(scores, history, 3071)
+    older = indexer._topk_with_lengths(scores, history, candidate_k - 1)
     return torch.cat((history[:, None], older), dim=1)
 
 

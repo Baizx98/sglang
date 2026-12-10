@@ -134,6 +134,8 @@ class KeyeTopKMaskMoeModel(Qwen3MoeModel):
                     for i in range(self.start_layer, self.end_layer)
                 }
             forward_batch._keye_ab_indexers = self._keye_ab_indexers
+            if canonical_prefetch and os.getenv("KEYE_HORIZON_LOOKAHEAD_EXECUTION"):
+                forward_batch._horizon_prepared_candidates = {}
         if os.getenv("KEYE_AGENT_TRACE_DIR") and not decode:
             from sglang.srt.layers.attention.keye_topk.agent_trace import flush
 

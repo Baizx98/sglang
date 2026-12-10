@@ -287,6 +287,7 @@ class HostLayer:
         self.gpu = None
         self.shared_cache = None
         self.gpu_prefetch_fingerprint = None
+        self.gpu_prefetch_trace = None
         if os.getenv("KEYE_HORIZON_TURN_GPU") == "1":
             if not mode:
                 raise ValueError("GPU turn storage requires an explicit turn policy")
@@ -374,6 +375,15 @@ class HostLayer:
         else:
             k, v, selected, counts = self.gpu.stage(slots.contiguous(), *tag, metadata is not None)
         if metadata is not None:
+            if self.gpu_prefetch_trace is not None:
+                from .canonical_prefetch import fingerprints
+
+                logical, physical = self.gpu_prefetch_trace
+                logical = logical.cpu()
+                self.gpu_prefetch_fingerprint = fingerprints(logical, batch.rids)
+                if self.trace_physical:
+                    emit(dict(kind="physical_prefetch", layer_id=layer_id,
+                              _row_arrays={"slots": physical.cpu(), "positions": logical}))
             physical_slots = slots.cpu()
             logical_slots = logical_indices.cpu()
             physical = [s for s in physical_slots.flatten().tolist() if s>=0]
@@ -387,6 +397,7 @@ class HostLayer:
                       topk_by_request={rid:hashlib.sha256(ids.contiguous().numpy().tobytes()).hexdigest()
                          for rid,ids in zip(metadata["request_ids"],logical_slots,strict=True)},**trace,**promotion))
         self.gpu_prefetch_fingerprint = None
+        self.gpu_prefetch_trace = None
         return k,v,selected
 
     def stage(self, slots, batch, layer_id, logical_indices):
@@ -632,6 +643,18 @@ class HostStore:
         shared = os.getenv("KEYE_HORIZON_TURN_COMPACT") == "1"
         banks = None
         scratch = owners = ranked_prefetch_stream = None
+        execution = os.getenv("KEYE_HORIZON_LOOKAHEAD_EXECUTION", "")
+        self.early_candidates = bool(execution)
+        self.profile_prediction = os.getenv("KEYE_HORIZON_LOOKAHEAD_PROFILE") == "1"
+        self.trace_prefetch = bool(os.getenv("KEYE_HORIZON_PROBE_DIR"))
+        self.prediction_stream = None
+        if self.early_candidates:
+            if (execution not in {"serial", "async"} or not ranked_staging
+                    or not os.getenv("KEYE_RESCORE_USE_LAYERS", "").strip()
+                    or os.getenv("KEYE_HORIZON_SHARED_ASYNC") != "1"):
+                raise ValueError("Early Keye candidates require rescore layers and async shared KV")
+            if execution == "async":
+                self.prediction_stream = torch.cuda.Stream(device=pool.device)
         gross_rows = None
         if ranked_staging is not None:
             if (ranked_staging not in {"incumbent", "rank"} or shared or deferred or ab

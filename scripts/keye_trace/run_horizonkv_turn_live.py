@@ -15,6 +15,7 @@ from horizonkv_predictive_runtime import inventory, post
 from run_horizonkv_shared_prefix_live import GPUS, SEED
 
 MODES = ("lru", "pause")
+L40S = "GPU-79886749-8f57-63a5-8c8e-8a68a085565a"
 PREFIX = "turnlive__"
 OWNERS = ((0,1,2,3),(2,3,4,5),(0,1,4,5))*2
 COHORTS = {
@@ -75,10 +76,10 @@ def waves(source, steps, tail_steps, cohort="swe"):
 
 def launch(root, mode, cfg, schedule):
     # Worker shutdown can return before the CUDA driver releases its context.
-    selected=inventory(GPUS[:1],require_idle=True,idle_grace_seconds=15)
+    selected=inventory((cfg.gpu_uuid,),require_idle=True,idle_grace_seconds=15)
     root.mkdir(exist_ok=True)
     env={k:v for k,v in os.environ.items() if not k.startswith(("KEYE_","SGLANG_"))}
-    opts=dict(CUDA_VISIBLE_DEVICES=GPUS[0],KEYE_SM80_DSA="1",KEYE_SM80_EXACT_TOPK="1",
+    opts=dict(CUDA_VISIBLE_DEVICES=cfg.gpu_uuid,KEYE_SM80_DSA="1",KEYE_SM80_EXACT_TOPK="1",
         KEYE_HORIZON_STORAGE="lru",KEYE_HORIZON_HOST_RADIX="1",
         KEYE_HORIZON_CACHE_TOKENS=str(4*cfg.capacity),KEYE_HORIZON_COMPACT_BATCH_KV="1",
         KEYE_HORIZON_CANONICAL_PREFETCH_WIDTH="512",
@@ -101,6 +102,11 @@ def launch(root, mode, cfg, schedule):
             opts["KEYE_HORIZON_SHARED_ASYNC"] = "1"
         if cfg.packed_rank:
             opts["KEYE_HORIZON_SHARED_PACKED_RANK"] = "1"
+    if cfg.lookahead_execution:
+        opts["KEYE_HORIZON_LOOKAHEAD_EXECUTION"] = cfg.lookahead_execution
+        opts["KEYE_HORIZON_LOOKAHEAD_PROFILE"] = "1"
+        opts["KEYE_RESCORE_USE_LAYERS"] = ",".join(map(str, range(1, 48)))
+        opts["KEYE_RESCORE_CANDIDATE_K"] = str(cfg.candidate_width)
     if cfg.shared_staging:
         opts["KEYE_HORIZON_TURN_COMPACT"] = "1"
     if cfg.dynamic:
@@ -283,7 +289,7 @@ def audit(root, schedule, deferred=False, modes=MODES, completion_probe=False):
         matched_owner_mask_frames=sum(r["active_or_ready_mask"] >= 0 for r in rows),
         saturated_commits=sum(r["saturates_resident"] for r in rows),
         verified_equal_after_saturation=sum(r["follows_saturated"] for r in rows),
-        policies=modes, hardware="single A6000, CPU-offloaded weights",
+        policies=modes, hardware=f"single {allocation['gpu_name']}, CPU-offloaded weights",
         contract="Paired full model HostStore. Probe timing is descriptive with CPU-offloaded weights."))
 
 
@@ -322,6 +328,8 @@ def main():
     p.add_argument("--cohort", choices=(*COHORTS, "qasper"), default="swe")
     p.add_argument("--out",required=True,type=Path)
     p.add_argument("--port",type=int,default=31414)
+    p.add_argument("--gpu-uuid", choices=(GPUS[0], L40S), default=GPUS[0],
+                   help="Use the A6000 for timing, or the L40S for functional validation")
     p.add_argument("--capacity",type=int,default=2048)
     p.add_argument("--steps",type=int,default=8)
     p.add_argument("--tail-steps",type=int,default=0,
@@ -345,6 +353,9 @@ def main():
                    help="Use a separate stream for shared KV prefetch")
     p.add_argument("--admission-selector", choices=("topk", "bucket"), default="topk",
                    help="Deterministic device-side selector for --ranked-admission")
+    p.add_argument("--lookahead-execution", choices=("serial", "async"),
+                   help="Produce the candidate list one layer early and consume it in target rerank")
+    p.add_argument("--candidate-width", type=int, choices=(3072, 8192), default=3072)
     p.add_argument("--startup-timeout", type=float, default=720,
                    help="Maximum seconds to wait for the model worker")
     p.add_argument("--cpu-offload-gb", type=int, default=28,
@@ -358,6 +369,8 @@ def main():
         p.error(f"--mode must be one of {', '.join((*modes, 'both', 'audit'))}")
     if not cfg.ranked_admission and (cfg.admission_selector != "topk" or cfg.async_prefetch or cfg.packed_rank):
         p.error("Selector, prefetch and rank options require --ranked-admission")
+    if cfg.lookahead_execution and not cfg.async_prefetch:
+        p.error("--lookahead-execution requires --async-prefetch")
     if cfg.ranked_admission and (
         not cfg.device_cache or cfg.defer_eviction or cfg.shared_staging or not 0 < cfg.capacity <= 2048
     ):
@@ -401,6 +414,11 @@ def main():
         frozen["async_prefetch"] = True
     if cfg.packed_rank:
         frozen["packed_rank"] = True
+    if cfg.lookahead_execution:
+        frozen["lookahead_execution"] = cfg.lookahead_execution
+        frozen["candidate_width"] = cfg.candidate_width
+    if cfg.gpu_uuid != GPUS[0]:
+        frozen["gpu_uuid"] = cfg.gpu_uuid
     frozen_path = cfg.out/"frozen.json"
     if frozen_path.exists():
         previous = json.loads(frozen_path.read_text())

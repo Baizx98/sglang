@@ -1,5 +1,6 @@
-"""Experimental shared HostLayer prefetch of a fixed cross-layer candidate list."""
+"""Experimental shared HostLayer prefetch and early candidate production."""
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 import hashlib
 import os
@@ -23,6 +24,39 @@ class Pending:
             stream.wait_event(self.ready)
             self.k.record_stream(stream)
             self.v.record_stream(stream)
+
+
+@dataclass
+class PreparedCandidates:
+    indices: torch.Tensor
+    published: torch.cuda.Event
+    profile: tuple[torch.cuda.Event, torch.cuda.Event, torch.cuda.Event] | None
+
+    def consume(self, batch, layer):
+        main = torch.cuda.current_stream()
+        if self.profile is None:
+            main.wait_event(self.published)
+        else:
+            from .horizonkv_probe import batch_metadata, emit
+
+            source, begin, end = self.profile
+            target = torch.cuda.Event(enable_timing=True)
+            consumed = torch.cuda.Event(enable_timing=True)
+            target.record(main)
+            main.wait_event(self.published)
+            consumed.record(main)
+            metadata = batch_metadata(batch)
+            if metadata is not None:
+                for name, lo, hi in (
+                    ("prediction", begin, end),
+                    ("prediction_publication", end, self.published),
+                    ("target_before_candidate_wait", source, target),
+                    ("target_candidate_wait", target, consumed),
+                ):
+                    emit(dict(kind="lookahead_phase", layer_id=layer, component=name, **metadata),
+                         (lo, hi, source))
+        self.indices.record_stream(main)
+        return self.indices
 
 
 def fingerprints(logical, rids):
@@ -85,9 +119,15 @@ def issue(source_layer, hidden_states, positions, batch):
         return
     from sglang.srt.layers.attention.keye_sa_backend import transform_index_page_table_decode
     from sglang.srt.layers.attention.keye_topk.agent_trace import predict
+    from sglang.srt.layers.attention.keye_topk.keye_indexer import (
+        _rescore_candidate_k, _rescore_enabled, _rescore_use_layers,
+    )
 
     store = batch.token_to_kv_pool.horizon_store
     target_indexers = batch._keye_ab_indexers
+    rescore_layers = (
+        _rescore_use_layers() if store.early_candidates and _rescore_enabled() else ()
+    )
     inputs = (
         (source_layer + 1, hidden_states),
         (source_layer, getattr(batch, "_keye_lookahead_previous_x", None)),
@@ -98,13 +138,44 @@ def issue(source_layer, hidden_states, positions, batch):
             continue
         if target == source_layer and target != store.start_layer:
             continue
-        selected = predict(indexer, previous, positions, batch, target,project_on_decode_device)
-        logical = selected[:, 1 : store.prefetch_width + 1].contiguous()
-        metadata = batch.attn_backend.get_indexer_metadata(target, batch)
-        physical = transform_index_page_table_decode(
-            page_table=metadata.get_page_table_1(), topk_indices=logical, page_size=1
-        )
         host = store.layers[target - store.start_layer]
+        early = target in rescore_layers
+        stream = store.prediction_stream if early else None
+        main = torch.cuda.current_stream()
+        profile = None
+        if early and store.profile_prediction:
+            profile = tuple(torch.cuda.Event(enable_timing=True) for _ in range(3))
+            profile[0].record(main)
+        if stream is not None:
+            stream.wait_stream(main)
+            previous.record_stream(stream)
+            positions.record_stream(stream)
+        with torch.cuda.stream(stream) if stream is not None else nullcontext():
+            if profile is not None:
+                profile[1].record()
+            width = _rescore_candidate_k(target) if early else 3072
+            selected = predict(indexer, previous, positions, batch, target,
+                               project_on_decode_device, candidate_k=width)
+            if profile is not None:
+                profile[2].record()
+            logical = selected[:, 1 : store.prefetch_width + 1].contiguous()
+            metadata = batch.attn_backend.get_indexer_metadata(target, batch)
+            physical = transform_index_page_table_decode(
+                page_table=metadata.get_page_table_1(), topk_indices=logical, page_size=1
+            )
+            if early:
+                if target in batch._horizon_prepared_candidates:
+                    raise RuntimeError(f"Duplicate early prediction for Keye layer {target}")
+                host.gpu.issue(physical.contiguous())
+                if store.trace_prefetch:
+                    host.gpu_prefetch_trace = (logical, physical)
+                published = torch.cuda.Event(enable_timing=profile is not None)
+                published.record()
+                batch._horizon_prepared_candidates[target] = PreparedCandidates(
+                    selected, published, profile
+                )
+        if early:
+            continue
         if host.gpu is not None:
             host.gpu.issue(physical.contiguous())
             if host.trace_physical:
