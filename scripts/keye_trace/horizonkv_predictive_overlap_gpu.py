@@ -33,12 +33,16 @@ MODES = ("serial", "async", "async-late-join", "async-pooled-512", "async-pooled
 PACKED_CTA_MODES = {f"async-packed-compact-cta{ctas}": ctas for ctas in (84, 168, 672, 1344)}
 SCATTER_MODES = ("async-packed-scatter", "ready-packed-scatter")
 SERIAL_MODES = ("serial", "serial-packed-compact")
+LATE_PREDICTION_MODES = {
+    "async-packed-after-qk": "qk_norm_rope",
+    "async-packed-after-attention": "attention",
+}
 PACKED_MODES = ("async-packed", "ready-packed", "async-packed-pooled-512",
                 "async-packed-compact", "ready-packed-compact", "serial-packed-compact",
-                *PACKED_CTA_MODES, *SCATTER_MODES)
+                *PACKED_CTA_MODES, *SCATTER_MODES, *LATE_PREDICTION_MODES)
 COMPACT_MODES = ("async-raw-compact", "async-packed-compact", "async-raw-compact-rebate",
                  "ready-raw-compact", "ready-packed-compact", "serial-packed-compact",
-                 *PACKED_CTA_MODES, *SCATTER_MODES)
+                 *PACKED_CTA_MODES, *SCATTER_MODES, *LATE_PREDICTION_MODES)
 PREFIX_MODES = ("async-pooled-512-prefix", "async-packed-pooled-512")
 SWAP_MODES = ("async-swap", "ready-swap")
 POOLED_BUDGET = {"async-pooled-512": 512, "async-pooled-1024": 1024,
@@ -243,7 +247,8 @@ class Pair:
                 self.cache.invalidate(current)
 
     def run(self):
-        h, residual = self.source.forward(on_input=self.issue)
+        trigger = LATE_PREDICTION_MODES.get(self.mode, "input_norm")
+        h, residual = self.source.forward(on_input=self.issue, on_input_at=trigger)
         result = self.target.forward(h, residual, get_candidates=self.candidates, shared=self)
         if self.target.record_stages:
             for label, a, b in (

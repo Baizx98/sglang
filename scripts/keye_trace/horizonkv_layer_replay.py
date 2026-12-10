@@ -254,7 +254,8 @@ class ReplayLayer:
         end.record()
         self.stage_events.append((name, start, end))
 
-    def forward(self, hidden=None, residual=None, *, on_input=None, get_candidates=None, shared=None):
+    def forward(self, hidden=None, residual=None, *, on_input=None, on_input_at="input_norm",
+                get_candidates=None, shared=None):
         from horizonkv_host_kernels import gather, write_current, update_prefetched_current
         from sglang.srt.layers.attention.keye_topk.ampere_indexer import (
             keye_indexer_score_candidates,
@@ -273,7 +274,7 @@ class ReplayLayer:
             else:
                 h, residual = layer.input_layernorm(h, residual)
         self.last_attention_input = h
-        if on_input is not None:
+        if on_input is not None and on_input_at == "input_norm":
             on_input(h)
         with self.span("qkv_projection"):
             qkv, _ = attn.qkv_proj(h)
@@ -281,6 +282,8 @@ class ReplayLayer:
         with self.span("qk_norm_rope"):
             q, k = attn._apply_qk_norm(q, k)
             q, k = attn.rotary_emb(data.positions, q, k)
+        if on_input is not None and on_input_at == "qk_norm_rope":
+            on_input(h)
         self.last_query = q
         with self.span("indexer_query_prepare"):
             iq, ik, weights = attn.sa_indexer._get_q_k_w_bf16(h, data.positions, False)
@@ -355,6 +358,8 @@ class ReplayLayer:
                                               sm_scale=attn.scaling, is_decode=True,
                                               workspace=self.workspace, scratch_kv=scratch)
         self.last_attention_output = output
+        if on_input is not None and on_input_at == "attention":
+            on_input(h)
         if shared is not None:
             with self.span("kv_promote"):
                 shared.cache.finish()
