@@ -274,7 +274,8 @@ class SharedLiveCache:
         if rows.numel():
             # A writer can replace the same pinned row the copy stream reads.
             # Order either the CPU assignment or the device write after UVA.
-            self._join_prefetch()
+            if self.pending and self.prefetch_done is not None:
+                self._join_profiled_prefetch()
             invalidate[(triton.cdiv(rows.numel(), 256),)](
                 rows, self.map, self.slots, rows.numel(), 256,
             )
@@ -338,10 +339,11 @@ class SharedLiveCache:
         lookup_demand[grid](ids, self.map, self.selected, n, 256)
 
     def _join_profiled_prefetch(self):
-        if self.phase_events is not None:
+        record = self.phase_events is not None and not self.prefetch_joined
+        if record:
             self.phase_events["join_begin"].record()
         self._join_prefetch()
-        if self.phase_events is not None:
+        if record:
             self.phase_events["join_end"].record()
 
     def stage(self, ids):
