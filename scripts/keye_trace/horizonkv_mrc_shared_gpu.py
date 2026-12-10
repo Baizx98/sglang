@@ -17,6 +17,7 @@ from horizonkv_mrc_replay import compile_native, read_shadow
 from horizonkv_mrc_staging_budget import CAP, FIRST, PREFETCH_ROWS, split_frames
 from sglang.srt.layers.attention.keye_dsa_sm80 import KeyeDSAWorkspace, keye_dsa_paged_attention
 from sglang.srt.layers.attention.keye_topk.shared_turn_gpu import SharedLiveCache
+from sglang.srt.layers.attention.keye_topk.shared_slot_swap import SlotSwapArena, SlotSwapCache
 from sglang.srt.layers.attention.keye_topk.turn_gpu import PinnedPointer, copy_rows
 
 POLICIES = ("incumbent", "incumbent-rank-bin32")
@@ -108,7 +109,8 @@ def attend(query, resident, slots, workspace, scratch=None):
     )
 
 
-def pair(native, paths, repeats, online, selector, async_prefetch, phase_events, packed_rank):
+def pair(native, paths, repeats, online, selector, async_prefetch, phase_events, packed_rank,
+         compare_slot_swap=False):
     generator = torch.Generator().manual_seed(SEED)
     plans = [[build_frames(native, p, policy) for p in paths] for policy in POLICIES]
     cpu = [[torch.empty((pool, 4, 128), dtype=torch.bfloat16, pin_memory=True)
@@ -123,19 +125,30 @@ def pair(native, paths, repeats, online, selector, async_prefetch, phase_events,
     work = KeyeDSAWorkspace()
     inputs = [[frames if online else list(map(to_cuda, frames)) for frames, _, _ in group]
               for group in plans]
+    arms = [(policy, swap) for swap in ((False, True) if compare_slot_swap else (False,))
+            for policy in range(len(POLICIES))]
+    swap_arenas = []
     caches = raw = None
     if online:
         caches = []
-        for mode in POLICIES:
+        for policy, swap in arms:
             owners = [None, None] if async_prefetch else None
             stream = torch.cuda.Stream() if async_prefetch else None
-            caches.append([
-                SharedLiveCache(host, CAP, BATCH, PREFETCH_ROWS // BATCH, scratch,
-                                ranked=(mode == POLICIES[1]), selector=selector,
-                                banks=owners, bank=layer % 2 if async_prefetch else 0,
-                                prefetch_stream=stream, packed_rank=packed_rank)
-                for layer, host in enumerate(cpu)
-            ])
+            options = dict(ranked=policy == 1, selector=selector, prefetch_stream=stream,
+                           packed_rank=packed_rank)
+            width = PREFETCH_ROWS // BATCH
+            if swap:
+                physical = SlotSwapArena(len(paths), CAP, BATCH, width, 2,
+                                         (4, 128), torch.bfloat16, "cuda")
+                caches.append([SlotSwapCache(host, CAP, BATCH, width, physical, layer,
+                                             bank=layer % 2, **options)
+                               for layer, host in enumerate(cpu)])
+            else:
+                physical = None
+                caches.append([SharedLiveCache(host, CAP, BATCH, width, scratch, banks=owners,
+                                               bank=layer % 2 if async_prefetch else 0, **options)
+                               for layer, host in enumerate(cpu)])
+            swap_arenas.append(physical)
         layers = [[c.resident for c in group] for group in caches]
         raw = []
         for path in paths:
@@ -153,26 +166,30 @@ def pair(native, paths, repeats, online, selector, async_prefetch, phase_events,
         cache.invalidate(writes)
         cache.issue(predicted)
 
-    def execute(policy, begin, end, verify=False, events=None):
+    def execute(arm, begin, end, verify=False, events=None):
         # Reuse exactly one scratch arena across both layers. Promotion runs
         # after that layer's read and before any later overwrite of scratch.
         outputs = []
+        policy, swap = arms[arm]
+        attention_scratch = None if swap else scratch
         if online and begin == 0:
-            for cache in caches[policy]:
+            if swap:
+                swap_arenas[arm].reset()
+            for cache in caches[arm]:
                 cache.reset()
         for tick in range(begin, end):
             if async_prefetch:
-                issue(caches[policy][0], 0, tick, events)
+                issue(caches[arm][0], 0, tick, events)
             for layer, frames in enumerate(inputs[policy]):
                 step = frames[tick]
-                kv = layers[policy][layer]
+                kv = layers[arm][layer]
                 if online:
-                    cache = caches[policy][layer]
+                    cache = caches[arm][layer]
                     _, predicted, demand = raw[layer][tick]
                     if not async_prefetch:
                         issue(cache, layer, tick, events)
                     elif layer + 1 < len(paths):
-                        issue(caches[policy][layer + 1], layer + 1, tick, events)
+                        issue(caches[arm][layer + 1], layer + 1, tick, events)
                     if events is not None:
                         events[tick, layer]["demand_begin"].record()
                     slots = cache.stage(demand)
@@ -188,14 +205,15 @@ def pair(native, paths, repeats, online, selector, async_prefetch, phase_events,
                     copy(hosts[layer], kv, step.direct)
                     copy(hosts[layer], scratch, step.bypass)
                     slots = step.slots
-                out = attend(query, kv, slots, work, scratch)
+                out = attend(query, kv, slots, work, attention_scratch)
                 if verify:
                     original = plans[policy][layer][2][tick].ravel()
                     valid = original >= 0
                     logical = original[valid]
                     virtual = slots.cpu().numpy().ravel()[valid]
                     for host, first, second in zip(cpu[layer], kv, scratch, strict=True):
-                        actual = torch.cat((first, second))[virtual].cpu()
+                        backing = first if swap else torch.cat((first, second))
+                        actual = backing[virtual].cpu()
                         assert torch.equal(actual.view(torch.int16), host[logical].view(torch.int16))
                     if tick == 8:
                         # Legacy contiguous decode and split-arena decode must
@@ -221,12 +239,13 @@ def pair(native, paths, repeats, online, selector, async_prefetch, phase_events,
     warm.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(warm):
         control = execute(0, 0, steps_per_layer, verify=True)
-        test = execute(1, 0, steps_per_layer, verify=True)
-        for a, b in zip(control, test, strict=True):
-            torch.testing.assert_close(a, b, rtol=0, atol=0)
+        for arm in range(1, len(arms)):
+            test = execute(arm, 0, steps_per_layer, verify=True)
+            for a, b in zip(control, test, strict=True):
+                torch.testing.assert_close(a, b, rtol=0, atol=0)
     torch.cuda.current_stream().wait_stream(warm)
     graphs = []
-    for arm in range(2):
+    for arm in range(len(arms)):
         prefix, steady = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
         with torch.cuda.graph(prefix):
             execute(arm, 0, FIRST)
@@ -238,8 +257,12 @@ def pair(native, paths, repeats, online, selector, async_prefetch, phase_events,
         graphs.append((prefix, steady))
     start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
     measurements = []
+    rng = np.random.default_rng(SEED)
+    stats = [np.array([f.counts for frames, _, _ in trace for f in frames[FIRST:]]).sum(axis=0)
+             for trace in plans]
     for trial in range(repeats):
-        for arm in (trial % 2, 1 - trial % 2):
+        order = rng.permutation(len(arms)).tolist() if compare_slot_swap else (trial % 2, 1 - trial % 2)
+        for arm in order:
             prefix, steady = graphs[arm]
             prefix.replay()
             start.record()
@@ -247,20 +270,24 @@ def pair(native, paths, repeats, online, selector, async_prefetch, phase_events,
             end.record()
             end.synchronize()
             batches = len(paths) * (steps_per_layer - FIRST)
-            measurements.append(dict(policy=POLICIES[arm], trial=trial, timed_layer_batches=batches,
-                                     gpu_us_per_layer_batch=1000 * start.elapsed_time(end) / batches))
-    for arm, trace in enumerate(plans):
-        steady = np.array([f.counts for frames, _, _ in trace for f in frames[FIRST:]]).sum(axis=0)
-        for row in measurements:
-            if row["policy"] == POLICIES[arm]:
-                row.update(prefetch_rows=int(steady[2]), demand_rows=int(steady[4]),
-                           d2d_rows=int(steady[7] + steady[8]),
-                           policy_metadata_bytes=sum(c.metadata_bytes for c in caches[arm]) if online else 0)
+            policy, swap = arms[arm]
+            steady = stats[policy]
+            metadata = sum(c.metadata_bytes for c in caches[arm]) if online else 0
+            if swap:
+                metadata += swap_arenas[arm].prefetch_slots.nbytes
+            row = dict(policy=POLICIES[policy], trial=trial, timed_layer_batches=batches,
+                       gpu_us_per_layer_batch=1000 * start.elapsed_time(end) / batches,
+                       prefetch_rows=int(steady[2]), demand_rows=int(steady[4]),
+                       d2d_rows=0 if swap else int(steady[7] + steady[8]),
+                       policy_metadata_bytes=metadata)
+            if compare_slot_swap:
+                row.update(layout="swap" if swap else "copy", promoted_rows=int(steady[7]))
+            measurements.append(row)
     phases = []
     if phase_events:
         names = ("prefetch_begin", "prefetch_end", "demand_begin", "join_begin",
                  "join_end", "demand_ready", "attention_end", "promotion_end")
-        for arm in range(2):
+        for arm, (policy, swap) in enumerate(arms):
             prefix, _ = graphs[arm]
             origin = torch.cuda.Event(enable_timing=True, external=True)
             events = {(tick, layer): {
@@ -287,7 +314,10 @@ def pair(native, paths, repeats, online, selector, async_prefetch, phase_events,
                     )
                     for name, event in recorded.items()
                 }
-                phases.append(dict(policy=POLICIES[arm], step=tick, layer_slot=layer, **times))
+                row = dict(policy=POLICIES[policy], step=tick, layer_slot=layer, **times)
+                if compare_slot_swap:
+                    row["layout"] = "swap" if swap else "copy"
+                phases.append(row)
     return measurements, phases
 
 
@@ -303,6 +333,8 @@ def main():
     ap.add_argument("--selector", choices=("topk", "bucket"), default="topk")
     ap.add_argument("--async-prefetch", action="store_true")
     ap.add_argument("--packed-rank", action="store_true")
+    ap.add_argument("--compare-slot-swap", action="store_true",
+                    help="Pair copying and exchanging prefetched rows at identical capacity")
     ap.add_argument("--phase-events", action="store_true",
                     help="Record CUDA event timestamps in a separate profiled replay")
     cfg = ap.parse_args()
@@ -314,6 +346,8 @@ def main():
         ap.error("--phase-events and --packed-rank require --online")
     if cfg.async_prefetch and (not cfg.online or len(cfg.layers) < 2):
         ap.error("--async-prefetch requires --online and at least two layers")
+    if cfg.compare_slot_swap and not cfg.async_prefetch:
+        ap.error("--compare-slot-swap requires async prefetch")
     if not cfg.plan_only:
         require_exclusive_device()
         device = torch.cuda.get_device_properties(0)
@@ -337,7 +371,8 @@ def main():
         require_exclusive_device()
         print(cohort, cfg.layers, flush=True)
         result, timestamps = pair(native, paths, cfg.repeats, cfg.online, cfg.selector,
-                                  cfg.async_prefetch, cfg.phase_events, cfg.packed_rank)
+                                  cfg.async_prefetch, cfg.phase_events, cfg.packed_rank,
+                                  cfg.compare_slot_swap)
         rows.extend(dict(cohort=cohort, **row) for row in result)
         phases.extend(dict(cohort=cohort, layer=cfg.layers[row["layer_slot"]], **row) for row in timestamps)
         require_exclusive_device()
@@ -353,6 +388,7 @@ def main():
         gpu_uuid=None if cfg.plan_only else GPU, torch=str(torch.__version__), cuda=torch.version.cuda,
         online=cfg.online, selector=cfg.selector if cfg.online else None,
         async_prefetch=cfg.async_prefetch, phase_events=cfg.phase_events, packed_rank=cfg.packed_rank,
+        compare_slot_swap=cfg.compare_slot_swap,
         scope=("online admission and traffic plus attention; next-layer overlap; excludes indexer"
                if cfg.async_prefetch else
                "online admission and traffic plus attention; serial phases; excludes indexer"
