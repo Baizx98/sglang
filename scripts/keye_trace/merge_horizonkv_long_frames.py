@@ -14,17 +14,18 @@ def merge(root, batch=4):
     done = root / f"merged-c{batch}.json"
     if done.exists():
         return json.loads(done.read_text())
-    groups = json.loads((root / "long-input-manifest.json").read_text())["groups"]
+    manifest = json.loads((root / "long-input-manifest.json").read_text())
     fixtures = root / "fixtures"
     total = 0
-    for rank in (0, 1):
+    ranks = range(len(manifest["input_gpus"])) if "input_gpus" in manifest else (0, 1)
+    for rank in ranks:
         path = fixtures / f"manifest_rank{rank:02d}.jsonl"
         records = [json.loads(s) for s in path.read_text().splitlines()]
         additions = []
-        for group in groups:
+        for group in manifest["groups"]:
             if len(group["waves"]) != batch:
                 continue
-            for layer in (1, 12, 24, 36, 47):
+            for layer in manifest.get("layers", (1, 12, 24, 36, 47)):
                 parts = []
                 for wave in group["waves"]:
                     candidates = [r for r in records if r["layer"] == layer and len(r["request_ids"]) == 1

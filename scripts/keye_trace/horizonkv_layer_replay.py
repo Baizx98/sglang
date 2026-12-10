@@ -77,8 +77,8 @@ def read_frames(root, wave, layer, batch=None):
         if (record["layer"] == layer and record["request_ids"][0].startswith(f"replay__wave{wave:03d}__")
                 and (batch is None or len(record["request_ids"]) == batch)):
             value = torch.load(fixtures / record["file"], weights_only=False)
-            peer = torch.load(fixtures / record["file"].replace("rank00", "rank01"), weights_only=False)
-            value["peer"] = peer
+            peer = fixtures / record["file"].replace("rank00", "rank01")
+            value["peer"] = torch.load(peer, weights_only=False) if peer.exists() else None
             frames.append(value)
     return frames
 
@@ -89,6 +89,9 @@ class ReplayData:
     def __init__(self, root, frames, frame, local_rank=None):
         self.frame = frame
         self.local_rank = local_rank
+        sharded = frame["peer"] is not None
+        if not sharded and local_rank is not None:
+            raise ValueError("Local-rank replay needs a tensor-parallel capture")
         self.num_kv_heads = 4 if local_rank is None else 2
         self.batch = len(frame["request_ids"])
         self.lengths = frame["seq_lens"].int().cuda()
@@ -102,10 +105,13 @@ class ReplayData:
         for row, rid in enumerate(frame["request_ids"]):
             prefix = f"{rid}_layer{frame['layer']:02d}_rank"
             a = torch.load(root / f"{prefix}00_history.pt", weights_only=False)
-            b = torch.load(root / f"{prefix}01_history.pt", weights_only=False)
+            b = torch.load(root / f"{prefix}01_history.pt", weights_only=False) if sharded else None
             length = a["length"]
-            self.hostk[row, :length] = torch.cat((a["main_k"], b["main_k"]), dim=1) if local_rank is None else (a if local_rank == 0 else b)["main_k"]
-            self.hostv[row, :length] = torch.cat((a["main_v"], b["main_v"]), dim=1) if local_rank is None else (a if local_rank == 0 else b)["main_v"]
+            for attr, field in ((self.hostk, "main_k"), (self.hostv, "main_v")):
+                if sharded and local_rank is None:
+                    attr[row, :length] = torch.cat((a[field], b[field]), dim=1)
+                else:
+                    attr[row, :length] = (b if local_rank == 1 else a)[field]
             index[row, :length] = a["index_k"]
             current_step = frame["steps"][row]
             for f in frames:
@@ -117,9 +123,12 @@ class ReplayData:
                 pos = int(f["seq_lens"][i]) - 1
                 if pos >= self.maxlen:
                     continue
-                d, p = f["deltas"][i], f["peer"]["deltas"][i]
-                self.hostk[row, pos] = torch.cat((d["main_k"], p["main_k"]), dim=0) if local_rank is None else d["main_k"]
-                self.hostv[row, pos] = torch.cat((d["main_v"], p["main_v"]), dim=0) if local_rank is None else d["main_v"]
+                d = f["deltas"][i]
+                for attr, field in ((self.hostk, "main_k"), (self.hostv, "main_v")):
+                    value = d[field]
+                    if sharded and local_rank is None:
+                        value = torch.cat((value, f["peer"]["deltas"][i][field]), dim=0)
+                    attr[row, pos] = value
                 index[row, pos] = d["index_k"]
                 if f["steps"][i] < current_step:
                     self.prior[rid].append((f["steps"][i], f["topk"][i]))
@@ -134,8 +143,12 @@ class ReplayData:
         if frame["needs_allreduce"]:
             self.hidden = (frame["hidden"] + frame["peer"]["hidden"]).cuda()
         self.source_attention_input = frame["attention_input"].cuda()
-        self.source_query = (torch.cat((frame["query"], frame["peer"]["query"]), dim=1) if local_rank is None else frame["query"]).reshape(self.batch, -1).cuda()
-        self.source_attention_output = (torch.cat((frame["attention_output"], frame["peer"]["attention_output"]), dim=-1) if local_rank is None else frame["attention_output"]).cuda()
+        query, output = frame["query"], frame["attention_output"]
+        if sharded and local_rank is None:
+            query = torch.cat((query, frame["peer"]["query"]), dim=1)
+            output = torch.cat((output, frame["peer"]["attention_output"]), dim=-1)
+        self.source_query = query.reshape(self.batch, -1).cuda()
+        self.source_attention_output = output.cuda()
 
 
 class ReplayLayer:

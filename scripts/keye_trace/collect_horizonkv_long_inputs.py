@@ -12,10 +12,11 @@ import time
 import urllib.request
 
 from horizonkv_single_runtime import GPU, INPUT_GPUS, REPO, notify, save, update
+from horizonkv_predictive_runtime import inventory
 from run_horizonkv_motivation import run_wave
 
 
-def freeze(root, samples):
+def freeze(root, samples, selected_groups, layers, input_gpus):
     source = REPO / "data/horizonkv-motivation/2026-10-14_pilot-v01/workloads-v02/requests.jsonl"
     rows = [json.loads(line) for line in source.read_text().splitlines()]
     ruler = lambda bucket: sorted([r for r in rows if r["task"] == "niah_multikey_1" and
@@ -29,6 +30,8 @@ def freeze(root, samples):
     waves = []
     group_records = []
     for label, selected in groups:
+        if selected_groups and label not in selected_groups:
+            continue
         assert len(selected) == samples, (label, len(selected))
         first = len(waves)
         for row in selected:
@@ -40,7 +43,7 @@ def freeze(root, samples):
     manifest = dict(source=str(source), source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
                     selection="Outcome-independent first case IDs for RULER; closest actual input length for QA; no truncation/repetition",
                     seed=20261014, groups=group_records, waves=waves,
-                    input_gpus=INPUT_GPUS, capture_concurrency=1,
+                    input_gpus=input_gpus, layers=layers, capture_concurrency=1,
                     note="C1 collection avoids full-model HBM OOM; any merged C4 layer replay is not C4 end-to-end serving")
     save(root / "long-input-manifest.json", manifest)
     return manifest
@@ -52,24 +55,38 @@ def main():
     parser.add_argument("--samples", type=int, default=4)
     parser.add_argument("--freeze-only", action="store_true")
     parser.add_argument("--start-wave", type=int, default=0)
+    parser.add_argument("--groups", nargs="+", choices=("QA16K", "RULER32K", "RULER64K", "QA100K", "RULER128K"))
+    parser.add_argument("--layers", type=int, nargs="+", default=(1, 12, 24, 36, 47))
+    parser.add_argument("--steps", type=int, default=40)
+    parser.add_argument("--port", type=int, default=31121)
+    parser.add_argument("--single-l40s", action="store_true")
+    parser.add_argument("--quiet-notify", action="store_true")
     args = parser.parse_args()
     root = args.run_dir.resolve()
+    gpus = INPUT_GPUS[1:] if args.single_l40s else INPUT_GPUS
     manifest_path = root / "long-input-manifest.json"
-    manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else freeze(root, args.samples)
+    manifest = (json.loads(manifest_path.read_text()) if manifest_path.exists()
+                else freeze(root, args.samples, args.groups, args.layers, gpus))
     if args.freeze_only:
         print(json.dumps(manifest["groups"]))
         return
+    if manifest["input_gpus"] != gpus or tuple(manifest.get("layers", args.layers)) != tuple(args.layers):
+        parser.error("GPU selection or layers differ from the frozen capture")
+    inventory(gpus, require_idle=True)
     command = [sys.executable, "-m", "sglang.launch_server", "--model-path", "/Tan/model/Keye-VL-2.0-30B-A3B",
-               "--trust-remote-code", "--host", "127.0.0.1", "--port", "31121", "--tp-size", "2",
+               "--trust-remote-code", "--host", "127.0.0.1", "--port", str(args.port), "--tp-size", str(len(gpus)),
                "--attention-backend", "keye_sa", "--context-length", "131328", "--max-total-tokens", "140000",
                "--max-running-requests", "1", "--chunked-prefill-size", "1024", "--mem-fraction-static", "0.85",
                "--disable-cuda-graph", "--disable-custom-all-reduce", "--disable-radix-cache",
                "--disable-overlap-schedule", "--dtype", "bfloat16", "--random-seed", "20261014"]
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES=",".join(INPUT_GPUS), KEYE_SM80_DSA="1",
+    if args.single_l40s:
+        command.extend(("--cpu-offload-gb", "34"))
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES=",".join(gpus), KEYE_SM80_DSA="1",
                KEYE_SM80_EXACT_TOPK="1", KEYE_LAYER_REPLAY_DIR=str(root / "fixtures"),
-               KEYE_LAYER_REPLAY_LAYERS="1,12,24,36,47", KEYE_LAYER_REPLAY_STEPS="40",
+               KEYE_LAYER_REPLAY_LAYERS=",".join(map(str, args.layers)),
+               KEYE_LAYER_REPLAY_STEPS=str(args.steps),
                OMP_NUM_THREADS="4", OPENBLAS_NUM_THREADS="4", PYTHONUNBUFFERED="1")
-    save(root / "long-capture-command.json", dict(command=command, gpus=INPUT_GPUS,
+    save(root / "long-capture-command.json", dict(command=command, gpus=gpus, layers=args.layers, steps=args.steps,
          source_commit=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip(),
          timing_evidence=False))
     server = None
@@ -77,9 +94,9 @@ def main():
         with (root / "long-capture-server.log").open("w") as log:
             server = subprocess.Popen(command, env=env, cwd=REPO, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         update(root, phase="loading_long_input_model", child_pid=server.pid, total_waves=len(manifest["waves"]),
-               detail="健康A6000+L40S只采集输入；C1，最多约131K，无故障卡。")
+               detail="单请求长输入采集，无性能测量。")
         deadline = time.time() + 900
-        url = "http://127.0.0.1:31121"
+        url = f"http://127.0.0.1:{args.port}"
         while time.time() < deadline:
             if server.poll() is not None:
                 raise RuntimeError(f"long input server exited {server.returncode}")
@@ -100,10 +117,10 @@ def main():
                 continue
             update(root, phase="collecting_long_inputs", completed_waves=ordinal,
                    detail=f"{item['group']} C1 wave {ordinal+1}/{len(manifest['waves'])}; L={item['rows'][0]['prompt_tokens']}")
-            result = run_wave(url, item["rows"], f"replay__wave{wave:03d}", 48, 1800)
+            result = run_wave(url, item["rows"], f"replay__wave{wave:03d}", args.steps + 8, 1800)
             assert len(result) == 1 and result[0]["response"]["output_ids"]
             save(root / f"input-wave{wave:03d}.json", result)
-            if (ordinal+1) % args.samples == 0:
+            if not args.quiet_notify and (ordinal+1) % args.samples == 0:
                 notify(f"HorizonKV长输入：{item['group']}真实输入{ordinal+1}/{len(manifest['waves'])}完成；采集耗时不作性能结果。")
         save(root / "long-input-complete.json", dict(waves=len(manifest["waves"])))
         update(root, phase="long_inputs_completed", completed_waves=len(manifest["waves"]),
