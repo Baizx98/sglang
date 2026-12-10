@@ -19,6 +19,7 @@ from horizonkv_packed_row import (
 from horizonkv_packed_row_gpu import read_record
 from run_horizonkv_turn_live import L40S
 from sglang.srt.layers.attention.keye_topk.ampere_indexer import keye_indexer_score_paged
+from sglang.srt.layers.attention.keye_topk.predictive_prefetch_budget import PrefetchBudget
 from sglang.srt.layers.attention.keye_topk.shared_turn_gpu import SharedLiveCache
 from sglang.srt.layers.attention.keye_topk.turn_gpu import PinnedPointer, invalidate
 from sglang.srt.layers.attention.nsa.transform_index import transform_index_page_table_decode
@@ -28,7 +29,10 @@ CAPACITY = 6144
 WIDTH = 512
 MODES = ("serial", "async", "async-late-join", "async-pooled-512", "async-pooled-1024",
          "ready-late-join")
-PACKED_MODES = ("async-packed", "ready-packed")
+PACKED_MODES = ("async-packed", "ready-packed", "async-packed-pooled-512")
+PREFIX_MODES = ("async-pooled-512-prefix", "async-packed-pooled-512")
+POOLED_BUDGET = {"async-pooled-512": 512, "async-pooled-1024": 1024,
+                 **dict.fromkeys(PREFIX_MODES, 512)}
 
 
 @triton.jit
@@ -91,9 +95,11 @@ class Pair:
         self.width = candidate_width
         self.mode = mode
         self.late_join = mode not in ("serial", "async")
-        self.pooled = int(mode.rsplit("-", 1)[-1]) if mode.startswith("async-pooled-") else 0
+        self.pooled = POOLED_BUDGET.get(mode, 0)
         data = target.data
         assert data.batch == 4
+        self.budget = (PrefetchBudget(data.batch, self.width - 1, self.pooled, data.lengths.device)
+                       if mode in PREFIX_MODES else None)
         host = tuple(x.flatten(0, 1) for x in (data.hostk, data.hostv))
         scratch_rows = data.batch * (2048 + WIDTH) - CAPACITY
         scratch = tuple(torch.empty((scratch_rows, 4, 128), device="cuda", dtype=torch.bfloat16)
@@ -159,7 +165,9 @@ class Pair:
                 physical = transform_index_page_table_decode(
                     page_table=data.page_table, topk_indices=history.contiguous(), page_size=1
                 )
-                if self.pooled:
+                if self.budget is not None:
+                    physical = self.budget.select(physical.contiguous(), self.cache.map)
+                elif self.pooled:
                     ranked = physical.T.contiguous().view(-1)
                     lane = torch.arange(ranked.numel(), device="cuda", dtype=torch.int32)
                     valid = (ranked >= 0) & (self.cache.map[ranked.clamp_min(0).long()] < 0)
@@ -208,7 +216,8 @@ def main():
     parser.add_argument("--width", type=int, choices=(3072, 8192), default=3072)
     parser.add_argument("--repeats", type=int, default=11)
     parser.add_argument("--min-step", type=int, default=8)
-    parser.add_argument("--modes", nargs="+", choices=(*MODES, *PACKED_MODES), default=MODES)
+    parser.add_argument("--modes", nargs="+", choices=(*MODES, *PACKED_MODES, "async-pooled-512-prefix"),
+                        default=MODES)
     parser.add_argument("--tables", type=Path, help="BF16 exponent tables for compressed modes")
     parser.add_argument("--functional", action="store_true", help="Verify eager and graph behavior on L40S")
     args = parser.parse_args()
