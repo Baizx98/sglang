@@ -65,7 +65,7 @@ def admission_keys(Slots, Last, Missing, Rank, Map, Keys, N, Tick,
     # All current hits stay ahead of misses. All misses stay ahead of old
     # history. Row ID resolves the remaining ties independently of CAS order.
     group = tl.where(old, last.to(tl.int64) * 128 + tl.where(last == Tick, 127, 0),
-                     Tick.to(tl.int64) * 128 + rank)
+                     tl.cast(Tick, tl.int64) * 128 + rank)
     row = tl.where(old, hit_row, miss_row)
     tl.store(Keys + i, tl.where(row >= 0, group * ROWS + row, -1), i < CAP + N)
 
