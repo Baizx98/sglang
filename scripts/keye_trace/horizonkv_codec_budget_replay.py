@@ -14,7 +14,7 @@ from horizonkv_activation_cache import digest, export, save
 from horizonkv_mrc_rank_hysteresis import counter
 from horizonkv_mrc_replay import compile_native, make_tape
 from horizonkv_packed_row import (
-    DIRECTORY_BLOCK, ELEMENTS, PACKED_BYTES, RAW_BYTES, SCATTER_ESCAPES, bf16_words, encode,
+    DIRECTORY_BLOCK, ELEMENTS, HEADS, PACKED_BYTES, RAW_BYTES, SCATTER_ESCAPES, bf16_words, encode,
 )
 from horizonkv_predictive_prefetch_cut import load_wave
 from horizonkv_mrc_rerank_order import CANDIDATE_WIDTHS, COHORTS
@@ -55,6 +55,7 @@ def measure(task):
         "raw": 0,
         "per-row": 8 * pool + CODEBOOK_BYTES,
         "block-bitmap": math.ceil(pool / DIRECTORY_BLOCK) * 16 + CODEBOOK_BYTES,
+        "fixed-row-bitmap": math.ceil(pool / 32) * 4 + CODEBOOK_BYTES + 2 * HEADS * 256,
     }
     output = []
     for width in CANDIDATE_WIDTHS:
