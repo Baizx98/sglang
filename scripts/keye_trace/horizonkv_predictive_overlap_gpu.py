@@ -31,10 +31,14 @@ WIDTH = 512
 MODES = ("serial", "async", "async-late-join", "async-pooled-512", "async-pooled-1024",
          "ready-late-join")
 PACKED_CTA_MODES = {f"async-packed-compact-cta{ctas}": ctas for ctas in (84, 168, 672, 1344)}
+SCATTER_MODES = ("async-packed-scatter", "ready-packed-scatter")
+SERIAL_MODES = ("serial", "serial-packed-compact")
 PACKED_MODES = ("async-packed", "ready-packed", "async-packed-pooled-512",
-                "async-packed-compact", "ready-packed-compact", *PACKED_CTA_MODES)
+                "async-packed-compact", "ready-packed-compact", "serial-packed-compact",
+                *PACKED_CTA_MODES, *SCATTER_MODES)
 COMPACT_MODES = ("async-raw-compact", "async-packed-compact", "async-raw-compact-rebate",
-                 "ready-raw-compact", "ready-packed-compact", *PACKED_CTA_MODES)
+                 "ready-raw-compact", "ready-packed-compact", "serial-packed-compact",
+                 *PACKED_CTA_MODES, *SCATTER_MODES)
 PREFIX_MODES = ("async-pooled-512-prefix", "async-packed-pooled-512")
 SWAP_MODES = ("async-swap", "ready-swap")
 POOLED_BUDGET = {"async-pooled-512": 512, "async-pooled-1024": 1024,
@@ -44,7 +48,8 @@ POOLED_BUDGET = {"async-pooled-512": 512, "async-pooled-1024": 1024,
 @triton.jit
 def copy_blocked_history(Blob, Bases, Masks, Table, RawK, RawV, Lengths, Src, Dst, K, V,
                          Count, MAXLEN: tl.constexpr, ROW: tl.constexpr,
-                         REM: tl.constexpr, SIDE: tl.constexpr, ScratchK=None, ScratchV=None):
+                         REM: tl.constexpr, SIDE: tl.constexpr, ScratchK=None, ScratchV=None,
+                         SCATTER: tl.constexpr=False):
     n = Count if ScratchK is None else tl.load(Count + 2)
     for index in range(tl.program_id(0), n, tl.num_programs(0)):
         row = tl.load(Src + index)
@@ -63,14 +68,14 @@ def copy_blocked_history(Blob, Bases, Masks, Table, RawK, RawV, Lengths, Src, Ds
                 tl.store(out_v + slot * (ROW // 2) + dim, tl.load(RawV + row * (ROW // 2) + dim))
             else:
                 read_record(Blob, Bases, Table, Src, Dst, K, V, index, True, ROW, REM, SIDE,
-                            Masks, ScratchK, ScratchV)
+                            Masks, ScratchK, ScratchV, SCATTER)
 
 
 class PackedHistory:
-    def __init__(self, data, table):
+    def __init__(self, data, table, *, scatter_exceptions=False):
         words = np.concatenate([bf16_words(x).reshape(-1, ELEMENTS // 2)
                                 for x in (data.hostk, data.hostv)], axis=1)
-        blob, directory, self.sizes, _ = encode(words, table)
+        blob, directory, self.sizes, _ = encode(words, table, scatter_exceptions=scatter_exceptions)
         bases, masks = block_directory(directory)
         np.testing.assert_array_equal(expand_directory(bases, masks, len(directory)), directory)
         self.source = PinnedPointer(torch.from_numpy(blob).pin_memory())
@@ -79,6 +84,7 @@ class PackedHistory:
         self.bytes = self.bases.nbytes + self.masks.nbytes + self.table.nbytes
         self.lengths = data.lengths
         self.maxlen = data.maxlen
+        self.scatter_exceptions = scatter_exceptions
         for row in data.current.tolist():
             self.sizes[row] = 2048
 
@@ -86,14 +92,15 @@ class PackedHistory:
         ctas = min(size, 84 if prefetch else 336)
         copy_blocked_history[(ctas,)](
             self.source, self.bases, self.masks, self.table, *raw, self.lengths,
-            *plan, *dest, size, self.maxlen, ELEMENTS, ESCAPES, ESCAPE_START, num_warps=4
+            *plan, *dest, size, self.maxlen, ELEMENTS, ESCAPES, ESCAPE_START,
+            SCATTER=self.scatter_exceptions, num_warps=4
         )
 
     def copy_compacted(self, raw, resident, scratch, plan, counts, size, demand_ctas):
         copy_blocked_history[(min(size, demand_ctas),)](
             self.source, self.bases, self.masks, self.table, *raw, self.lengths,
             *plan, *resident, counts, self.maxlen, ELEMENTS, ESCAPES, ESCAPE_START,
-            *scratch, num_warps=4
+            *scratch, SCATTER=self.scatter_exceptions, num_warps=4
         )
 
 
@@ -120,7 +127,7 @@ class Pair:
         self.source, self.target = source, target
         self.width = candidate_width
         self.mode = mode
-        self.late_join = mode not in ("serial", "async")
+        self.late_join = mode not in (*SERIAL_MODES, "async")
         self.pooled = POOLED_BUDGET.get(mode, 0)
         data = target.data
         assert data.batch == 4
@@ -129,7 +136,7 @@ class Pair:
                        if mode in PREFIX_MODES else None)
         host = tuple(x.flatten(0, 1) for x in (data.hostk, data.hostv))
         scratch_rows = data.batch * (2048 + WIDTH) - CAPACITY
-        self.prediction_stream = None if mode == "serial" else torch.cuda.Stream()
+        self.prediction_stream = None if mode in SERIAL_MODES else torch.cuda.Stream()
         self.copy_stream = torch.cuda.Stream()
         self.published = torch.cuda.Event()
         cache = dict(ranked=False, selector="bucket", prefetch_stream=self.copy_stream, packed_rank=True,
@@ -346,12 +353,19 @@ def main():
     target = ReplayLayer(load_layer(config, layers[1]), target_data, "shared")
     source.reset()
     source.forward()
-    packed = None if args.tables is None else PackedHistory(
-        target_data, np.load(args.tables)[f"layer{args.layer:02d}"]
-    )
+    histories = {}
+    if args.tables is not None:
+        with np.load(args.tables) as tables:
+            table = tables[f"layer{args.layer:02d}"]
+        formats = {mode in SCATTER_MODES for mode in args.modes if mode in PACKED_MODES}
+        if not formats and any(mode.endswith("-rebate") for mode in args.modes):
+            formats.add(False)
+        for scatter in sorted(formats):
+            histories[scatter] = PackedHistory(target_data, table, scatter_exceptions=scatter)
+    directory_credit = next(iter(histories.values())).bytes if histories else 0
     engines = {
         mode: Pair(source, target, args.width, mode,
-                   packed if mode in PACKED_MODES else None, 0 if packed is None else packed.bytes)
+                   histories[mode in SCATTER_MODES] if mode in PACKED_MODES else None, directory_credit)
         for mode in args.modes
     }
     samples, _ = interleaved_times(engines, args.repeats) if args.interleaved else ({}, [])
@@ -363,8 +377,8 @@ def main():
         if not args.functional:
             require_exclusive_device()
         print(mode, source_data.lengths.tolist(), a["steps"], flush=True)
-        history = packed if mode in PACKED_MODES else None
         engine = engines[mode]
+        history = engine.cache.history if mode in PACKED_MODES else None
         if args.functional:
             engine.reset()
             engine.run()

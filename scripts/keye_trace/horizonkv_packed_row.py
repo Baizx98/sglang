@@ -19,6 +19,8 @@ PACKED_BYTES = 1600
 TILE = 64
 ESCAPE_START = 1536 + ELEMENTS // TILE
 ESCAPES = PACKED_BYTES - ESCAPE_START
+SCATTER_START = 1536
+SCATTER_ESCAPES = (PACKED_BYTES - SCATTER_START) // 4
 DIRECTORY_BLOCK = 64
 CAPACITIES = (2048, 4096)
 
@@ -97,7 +99,7 @@ def make_table(hist):
     return np.pad(hot.astype(np.uint8), ((0, 0), (0, 1)))
 
 
-def encode(words, table):
+def encode(words, table, *, scatter_exceptions=False):
     palette = np.full((2*HEADS,256), 15, dtype=np.uint8)
     np.put_along_axis(palette, table[:, :15], np.broadcast_to(np.arange(15), (2*HEADS,15)), axis=1)
     exponent = ((words >> 7) & 255).astype(np.uint8)
@@ -106,7 +108,7 @@ def encode(words, table):
     exception = code == 15
     per_tile = exception.reshape(len(words), -1, TILE).sum(axis=2)
     num = per_tile.sum(axis=1)
-    raw = num > ESCAPES
+    raw = num > (SCATTER_ESCAPES if scatter_exceptions else ESCAPES)
     sizes = np.where(raw, RAW_BYTES, PACKED_BYTES).astype(np.int32)
     start = np.cumsum(sizes, dtype=np.int64)-sizes
     output = np.zeros(sizes.sum(), dtype=np.uint8)
@@ -119,12 +121,19 @@ def encode(words, table):
         else:
             output[offset:offset+ELEMENTS] = low[i]
             output[offset+ELEMENTS:offset+1536] = codes[i]
-            output[offset+1536:offset+ESCAPE_START] = offsets[i].astype(np.uint8)
-            output[offset+ESCAPE_START:offset+ESCAPE_START+num[i]] = exponent[i,exception[i]]
+            if scatter_exceptions:
+                fixes = output[offset+SCATTER_START:offset+PACKED_BYTES].view(np.uint16).reshape(-1, 2)
+                positions = np.flatnonzero(exception[i])
+                fixes[:, 0] = ELEMENTS
+                fixes[:num[i], 0] = positions
+                fixes[:num[i], 1] = words[i, positions]
+            else:
+                output[offset+1536:offset+ESCAPE_START] = offsets[i].astype(np.uint8)
+                output[offset+ESCAPE_START:offset+ESCAPE_START+num[i]] = exponent[i,exception[i]]
     return output, start | raw, sizes, num
 
 
-def decode_cpu(data, directory, table):
+def decode_cpu(data, directory, table, *, scatter_exceptions=False):
     words = np.empty((len(directory),ELEMENTS), dtype=np.uint16)
     h = np.arange(ELEMENTS)//HEAD_DIM
     for i, slot in enumerate(directory):
@@ -138,8 +147,13 @@ def decode_cpu(data, directory, table):
         code[::2], code[1::2] = nibble & 15, nibble >> 4
         exponent = table[h,code].astype(np.uint16)
         mask = code==15
-        exponent[mask] = data[offset+ESCAPE_START:offset+ESCAPE_START+mask.sum()]
+        if not scatter_exceptions:
+            exponent[mask] = data[offset+ESCAPE_START:offset+ESCAPE_START+mask.sum()]
         words[i] = ((lo & 128) << 8) | (exponent << 7) | (lo & 127)
+        if scatter_exceptions:
+            fixes = data[offset+SCATTER_START:offset+PACKED_BYTES].view(np.uint16).reshape(-1, 2)
+            pos, value = fixes[:mask.sum()].T
+            words[i, pos] = value
     return words
 
 

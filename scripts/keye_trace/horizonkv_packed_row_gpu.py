@@ -19,6 +19,7 @@ from horizonkv_admission_gpu import GPU, K, move_rows
 from horizonkv_host_kernels import HostPointer
 from horizonkv_packed_row import (
     DIRECTORY_BLOCK, ESCAPES, ESCAPE_START, ELEMENTS, HEADS, HEAD_DIM, PACKED_BYTES, RAW_BYTES,
+    SCATTER_ESCAPES, SCATTER_START,
     block_directory, encode, expand_directory, load_case, load_prediction, read_capture,
 )
 from horizonkv_shared_prefix import Retain
@@ -30,6 +31,8 @@ MODES = ("raw-vector", "raw-row", "row-packed", "row-packed-same-hbm",
 RECORD_BLOCK = tl.constexpr(DIRECTORY_BLOCK)
 RECORD_BYTES = tl.constexpr(PACKED_BYTES)
 RAW_EXTRA_BYTES = tl.constexpr(RAW_BYTES - PACKED_BYTES)
+SCATTER_OFFSET = tl.constexpr(SCATTER_START)
+SCATTER_SLOTS = tl.constexpr(SCATTER_ESCAPES)
 
 
 @triton.jit
@@ -48,7 +51,7 @@ def locate_record(Directory, RawMasks, source):
 @triton.jit
 def read_record(Blob, Directory, Table, Src, Dst, OutK, OutV, idx, PACKED:tl.constexpr,
                 ROW:tl.constexpr, REM:tl.constexpr, SIDE:tl.constexpr, RawMasks=None,
-                ScratchK=None, ScratchV=None):
+                ScratchK=None, ScratchV=None, SCATTER:tl.constexpr=False):
     source = tl.load(Src + idx)
     dest = tl.load(Dst + idx)
     t = tl.arange(0,16)[:,None]
@@ -59,19 +62,22 @@ def read_record(Blob, Directory, Table, Src, Dst, OutK, OutV, idx, PACKED:tl.con
     else:
         descriptor = tl.load(Directory + source) if PACKED else source.to(tl.int64)*(ROW*2)
     start = tl.multiple_of(descriptor & -2, 64)
+    ordinary = tl.full((16, 64), True, tl.int1)
     if PACKED and (descriptor & 1) == 0:
         base = tl.load(Blob + start + e).to(tl.uint16)
         byte = tl.load(Blob + start + ROW + e//2)
         code = (byte.to(tl.uint32) >> ((e&1)*4)) & 15
         escaped = code == 15
-        tile_offset = tl.load(Blob + start + 1536 + t).to(tl.int32)
-        rank = tile_offset + tl.cumsum(escaped.to(tl.int32),axis=1) - 1
-        # Fetch the whole bounded side plane alongside the other record
-        # fields. Resolving an outlier never launches a second PCIe read.
-        side = tl.load(Blob + start + SIDE + i, i < REM, 0).to(tl.uint16)
-        escaped_exp = tl.gather(tl.broadcast_to(side,(16,64)), tl.maximum(rank,0), axis=1)
         exponent = tl.load(Table + (e//128)*16+code).to(tl.uint16)
-        exponent = tl.where(escaped,escaped_exp,exponent)
+        if SCATTER:
+            ordinary = ~escaped
+        else:
+            tile_offset = tl.load(Blob + start + 1536 + t).to(tl.int32)
+            rank = tile_offset + tl.cumsum(escaped.to(tl.int32),axis=1) - 1
+            # Fetch the bounded side plane alongside the other record fields.
+            side = tl.load(Blob + start + SIDE + i, i < REM, 0).to(tl.uint16)
+            escaped_exp = tl.gather(tl.broadcast_to(side,(16,64)), tl.maximum(rank,0), axis=1)
+            exponent = tl.where(escaped,escaped_exp,exponent)
         words = ((base & 128) << 8) | (exponent << 7) | (base & 127)
     else:
         p = Blob.to(tl.pointer_type(tl.uint16))
@@ -83,8 +89,16 @@ def read_record(Blob, Directory, Table, Src, Dst, OutK, OutV, idx, PACKED:tl.con
         OutV = tl.where(dest >= 0, OutV, ScratchV)
     else:
         slot = dest
-    tl.store(OutK + slot*512+e, value, e < 512)
-    tl.store(OutV + slot*512+e-512, value, e >= 512)
+    tl.store(OutK + slot*512+e, value, ordinary & (e < 512))
+    tl.store(OutV + slot*512+e-512, value, ordinary & (e >= 512))
+    if SCATTER and (descriptor & 1) == 0:
+        # Fixup entries hold complete BF16 words and target lanes excluded above.
+        fixes = (Blob + start + SCATTER_OFFSET).to(tl.pointer_type(tl.uint32))
+        entry = tl.load(fixes + tl.arange(0, SCATTER_SLOTS))
+        position = (entry & 65535).to(tl.int32)
+        patched = (entry >> 16).to(tl.uint16).to(tl.bfloat16, bitcast=True)
+        tl.store(OutK + slot*512+position, patched, position < 512)
+        tl.store(OutV + slot*512+position-512, patched, (position >= 512) & (position < ROW))
 
 
 @triton.jit(do_not_specialize=["N"])
