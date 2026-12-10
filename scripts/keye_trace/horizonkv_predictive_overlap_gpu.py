@@ -432,6 +432,7 @@ def interleaved_times(engines, repeats, *, phase_events=False, pcie_rounds=0):
 
 @torch.inference_mode()
 def main():
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--capture", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
@@ -589,7 +590,7 @@ def main():
             export(args.out / "gpu-pcie-samples.csv", pcie)
     save(args.out / "run.json", dict(
         manifest_sha256=digest(args.capture / "fixtures/manifest_rank00.jsonl"),
-        commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+        commit=commit,
         gpu_uuid=device_uuid, cuda=torch.version.cuda, torch=str(torch.__version__),
         layers=layers, wave=args.wave, steps=a["steps"], context=target_data.lengths.tolist(),
         candidate_width=args.width, persistent_rows=CAPACITY, row_bytes=2048,
