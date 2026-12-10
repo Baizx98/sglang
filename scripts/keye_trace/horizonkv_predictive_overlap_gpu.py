@@ -1,9 +1,12 @@
 """Time a real two-layer §4.2 producer and a shared-cache target on one GPU."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 import subprocess
+from threading import Event
+from time import perf_counter
 
 import numpy as np
 import torch
@@ -319,7 +322,57 @@ def packed_layout(mode):
     return "blocked"
 
 
-def interleaved_times(engines, repeats, *, phase_events=False):
+def sample_pcie(engines, graphs, rounds, rng):
+    """Sample device-wide PCIe traffic during sustained graph replay."""
+    import pynvml
+
+    def poll(handle, done):
+        samples = []
+        while not done.is_set():
+            start = perf_counter()
+            rx = pynvml.nvmlDeviceGetPcieThroughput(handle, pynvml.NVML_PCIE_UTIL_RX_BYTES)
+            tx = pynvml.nvmlDeviceGetPcieThroughput(handle, pynvml.NVML_PCIE_UTIL_TX_BYTES)
+            samples.append((start, perf_counter(), rx, tx))
+            done.wait(0.02)
+        return samples
+
+    pynvml.nvmlInit()
+    try:
+        handle = pynvml.nvmlDeviceGetHandleByUUID(GPU)
+        rows = []
+        modes = list(engines)
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            for trial in range(rounds):
+                require_exclusive_device()
+                for index in rng.permutation(len(modes)):
+                    mode = modes[index]
+                    graph, _, _ = graphs[mode]
+                    done = Event()
+                    measure = worker.submit(poll, handle, done)
+                    start = perf_counter()
+                    total = 0
+                    try:
+                        while perf_counter() - start < 0.2:
+                            for _ in range(16):
+                                engines[mode].reset()
+                                graph.replay()
+                            torch.cuda.synchronize()
+                            total += 16
+                    finally:
+                        end = perf_counter()
+                        done.set()
+                    # The API observes a roughly 20 ms window. Trim replay edges.
+                    for sample_start, sample_end, rx, tx in measure.result():
+                        if sample_start - start >= 0.02 and end - sample_end >= 0.02:
+                            rows.append(dict(mode=mode, trial=trial, graphs=total, wall_seconds=end-start,
+                                             offset_seconds=sample_start-start,
+                                             rx_kb_per_second=rx, tx_kb_per_second=tx))
+        return rows
+    finally:
+        pynvml.nvmlShutdown()
+
+
+def interleaved_times(engines, repeats, *, phase_events=False, pcie_rounds=0):
     """Capture once per mode and compare all modes within each timing round."""
     graphs = {}
     for mode, engine in engines.items():
@@ -370,8 +423,9 @@ def interleaved_times(engines, repeats, *, phase_events=False):
                 else:
                     assert all(torch.equal(actual, expected)
                                for actual, expected in zip(output, reference, strict=True))
+    pcie = sample_pcie(engines, graphs, pcie_rounds, rng) if pcie_rounds else []
     require_exclusive_device()
-    return samples, phases
+    return samples, phases, pcie
 
 
 @torch.inference_mode()
@@ -394,6 +448,8 @@ def main():
     parser.add_argument("--paired-phases", action="store_true", help="Probe a separate interleaved graph per mode")
     parser.add_argument("--source-host", action="store_true",
                         help="Resolve the source layer's captured Top-k with live raw host demand")
+    parser.add_argument("--pcie-rounds", type=int, default=0,
+                        help="Collect separate NVML traffic samples during sustained replay")
     args = parser.parse_args()
     if any(mode in PACKED_MODES or mode.endswith("-rebate") for mode in args.modes) and args.tables is None:
         parser.error("Compressed modes require --tables")
@@ -401,6 +457,8 @@ def main():
         parser.error("Interleaved measurements require the A6000 timing mode")
     if args.paired_phases and not args.interleaved:
         parser.error("Paired phase probes require interleaved measurements")
+    if args.pcie_rounds < 0 or (args.pcie_rounds and not args.interleaved):
+        parser.error("PCIe samples require an interleaved benchmark and a nonnegative round count")
     if not args.functional:
         require_exclusive_device()
     config = initialize()
@@ -448,9 +506,10 @@ def main():
                    directory_credit, host_source)
         for mode in args.modes
     }
-    samples, _ = interleaved_times(engines, args.repeats) if args.interleaved else ({}, [])
-    probe_samples, paired_phases = (interleaved_times(engines, args.repeats, phase_events=True)
-                                    if args.paired_phases else ({}, []))
+    samples, _, pcie = (interleaved_times(engines, args.repeats, pcie_rounds=args.pcie_rounds)
+                        if args.interleaved else ({}, [], []))
+    probe_samples, paired_phases, _ = (interleaved_times(engines, args.repeats, phase_events=True)
+                                       if args.paired_phases else ({}, [], []))
     output, indices, candidates = None, None, None
     rows, phases = [], []
     for mode in args.modes:
@@ -522,6 +581,8 @@ def main():
             export(args.out / "gpu-paired-phases.csv", paired_phases)
             export(args.out / "gpu-probe-timings.csv", [dict(mode=mode, trial=t, elapsed_us=elapsed)
                    for mode, times in probe_samples.items() for t, elapsed in enumerate(times)])
+        if pcie:
+            export(args.out / "gpu-pcie-samples.csv", pcie)
     save(args.out / "run.json", dict(
         manifest_sha256=digest(args.capture / "fixtures/manifest_rank00.jsonl"),
         commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
@@ -533,6 +594,7 @@ def main():
         functional_only=args.functional,
         interleaved=args.interleaved, seed=20261210 if args.interleaved else None,
         paired_phases=args.paired_phases,
+        pcie_rounds=args.pcie_rounds,
         source_host=args.source_host,
         source_kv_hbm_bytes=(source.k.nbytes + source.v.nbytes if host_source is None else host_source.working_bytes),
         scope="Source compute uses captured native selection, target projects and reranks real candidates.",
