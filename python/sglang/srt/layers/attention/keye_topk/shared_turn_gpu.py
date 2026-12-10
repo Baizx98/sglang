@@ -95,7 +95,7 @@ def release_slots(Slots, Map, Keep, Free, Count, CAP: tl.constexpr, BLOCK: tl.co
 def route_misses(Missing, Origins, N, Tick, Keep, Free, Counters, Map, Slots, Last,
                  Direct, DirectDst, Bypass, BypassDst, Promote, PromoteDst,
                  CAP: tl.constexpr, PREF_OFFSET: tl.constexpr, BYPASS_OFFSET: tl.constexpr,
-                 BLOCK: tl.constexpr):
+                 BLOCK: tl.constexpr, COMPACT_HOST: tl.constexpr = False):
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     row = tl.load(Missing + i, i < N, -1)
     previous = tl.load(Origins + i, i < N, -1)
@@ -114,10 +114,20 @@ def route_misses(Missing, Origins, N, Tick, Keep, Free, Counters, Map, Slots, La
     tl.store(Map + row, visible, row >= 0)
     tl.store(Slots + slot, row, accepted)
     tl.store(Last + slot, Tick, accepted)
-    tl.store(Direct + i, tl.where(accepted & ~prefetched, row, -1), i < N)
     tl.store(DirectDst + i, slot, i < N)
-    tl.store(Bypass + i, tl.where(spill, row, -1), i < N)
-    tl.store(BypassDst + i, scratch, i < N)
+    if COMPACT_HOST:
+        # Keep lane-wise DirectDst for commit. Compact the two source arrays
+        # into a set of host rows and their signed destination slots.
+        host = (accepted & ~prefetched) | spill
+        count = tl.sum(host.to(tl.int32), axis=0)
+        first = tl.atomic_add(Counters + 2, count, count != 0, sem="relaxed")
+        place = first + tl.cumsum(host.to(tl.int32), axis=0) - 1
+        tl.store(Direct + place, row, host)
+        tl.store(Bypass + place, tl.where(accepted, slot, -1 - scratch), host)
+    else:
+        tl.store(Direct + i, tl.where(accepted & ~prefetched, row, -1), i < N)
+        tl.store(Bypass + i, tl.where(spill, row, -1), i < N)
+        tl.store(BypassDst + i, scratch, i < N)
     tl.store(Promote + i, tl.where(accepted & prefetched, temporary, -1), i < N)
     tl.store(PromoteDst + i, slot, i < N)
 
@@ -130,11 +140,33 @@ def publish_admissions(Missing, DirectDst, Map, N, BLOCK: tl.constexpr):
     tl.store(Map + row, slot, row >= 0)
 
 
+@triton.jit
+def copy_compact_raw(HostK, HostV, ResidentK, ResidentV, ScratchK, ScratchV,
+                     Rows, Targets, Counters, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    length = tl.load(Counters + 2)
+    columns = tl.arange(0, WIDTH)[None, :]
+    for start in range(tl.program_id(0) * BLOCK, length, tl.num_programs(0) * BLOCK):
+        lanes = start + tl.arange(0, BLOCK)
+        active = lanes < length
+        source = tl.load(Rows + lanes, active, 0)
+        target = tl.load(Targets + lanes, active, 0)
+        resident = target >= 0
+        slot = tl.where(resident, target, -1 - target)
+        read = source[:, None] * WIDTH + columns
+        write = slot[:, None] * WIDTH + columns
+        k = tl.load(HostK + read, active[:, None], 0)
+        v = tl.load(HostV + read, active[:, None], 0)
+        tl.store(tl.where(resident[:, None], ResidentK + write, ScratchK + write),
+                 k, active[:, None])
+        tl.store(tl.where(resident[:, None], ResidentV + write, ScratchV + write),
+                 v, active[:, None])
+
+
 class SharedLiveCache:
     """One layer's state with caller-owned scratch shared across serialized layers."""
 
     def __init__(self, host, capacity, batch, width, scratch, *, ranked, banks=None, bank=0,
-                 selector="topk", prefetch_stream=None, packed_rank=False):
+                 selector="topk", prefetch_stream=None, packed_rank=False, compact_host=False):
         k, v = host
         if (not 0 < capacity <= batch * 2048 or not 0 < width <= 2048
                 or k.shape != v.shape or k.dtype != v.dtype
@@ -151,6 +183,7 @@ class SharedLiveCache:
         self.marker = -2 - self.prefetch_rows
         self.ranked = ranked
         self.packed_rank = packed_rank
+        self.compact_host = compact_host
         if packed_rank and int(PACKED_BASE) + self.demand_rows * 64 >= self.marker:
             raise ValueError("Packed admissions overflow the temporary directory range")
         self.prefetch_stream = prefetch_stream
@@ -165,7 +198,7 @@ class SharedLiveCache:
         self.prefetch_offset = bank * self.prefetch_rows
         self.bypass_offset = len(self.banks) * self.prefetch_rows
         required = self.bypass_offset + self.demand_rows - capacity
-        if any(t.shape != (required, *k.shape[1:]) or t.device != device
+        if any(t.ndim != k.ndim or t.shape[0] < required or t.shape[1:] != k.shape[1:] or t.device != device
                or t.dtype != k.dtype or not t.is_contiguous() for t in scratch):
             raise ValueError("Scratch must fit prefetch plus one batch of bypass rows")
         self.prefetch_bank = tuple(t.narrow(0, self.prefetch_offset, self.prefetch_rows)
@@ -193,7 +226,7 @@ class SharedLiveCache:
         else:
             raise ValueError("Shared admission selector must be topk or bucket")
         self.free_count = ints(1)
-        self.counters = ints(2)
+        self.counters = ints(3 if compact_host else 2)
         self.prefetch = tuple(ints(self.prefetch_rows) for _ in range(2))
         self.direct, self.bypass, self.promote = (
             tuple(ints(self.demand_rows) for _ in range(2)) for _ in range(3)
@@ -262,6 +295,11 @@ class SharedLiveCache:
     def _copy(self, source, dest, plan, size):
         copy_rows[(triton.cdiv(size, 8),)](*source, *dest, *plan, size, self.head_width, 8)
 
+    def _copy_compacted_host(self, size):
+        grid = (min(triton.cdiv(size, 8), 336),)
+        copy_compact_raw[grid](*self.host, *self.resident, *self.scratch,
+                               self.direct[0], self.bypass[0], self.counters, self.head_width, 8)
+
     def stage(self, ids):
         if self.n or not 0 < ids.shape[0] <= self.batch or ids.shape[1] != 2048:
             raise RuntimeError("Invalid shared-cache demand")
@@ -295,10 +333,13 @@ class SharedLiveCache:
         route_misses[grid](
             self.missing, self.origins, n, self.tick, self.keep, self.free, self.counters,
             self.map, self.slots, self.last, *self.direct, *self.bypass, *self.promote,
-            self.capacity, self.prefetch_offset, self.bypass_offset, 256,
+            self.capacity, self.prefetch_offset, self.bypass_offset, 256, self.compact_host,
         )
-        self._copy(self.host, self.resident, self.direct, n)
-        self._copy(self.host, self.scratch, self.bypass, n)
+        if self.compact_host:
+            self._copy_compacted_host(n)
+        else:
+            self._copy(self.host, self.resident, self.direct, n)
+            self._copy(self.host, self.scratch, self.bypass, n)
         if self.phase_events is not None:
             self.phase_events["join_begin"].record()
         self._join_prefetch()

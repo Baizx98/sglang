@@ -47,7 +47,8 @@ def locate_record(Directory, RawMasks, source):
 
 @triton.jit
 def read_record(Blob, Directory, Table, Src, Dst, OutK, OutV, idx, PACKED:tl.constexpr,
-                ROW:tl.constexpr, REM:tl.constexpr, SIDE:tl.constexpr, RawMasks=None):
+                ROW:tl.constexpr, REM:tl.constexpr, SIDE:tl.constexpr, RawMasks=None,
+                ScratchK=None, ScratchV=None):
     source = tl.load(Src + idx)
     dest = tl.load(Dst + idx)
     t = tl.arange(0,16)[:,None]
@@ -76,8 +77,14 @@ def read_record(Blob, Directory, Table, Src, Dst, OutK, OutV, idx, PACKED:tl.con
         p = Blob.to(tl.pointer_type(tl.uint16))
         words = tl.load(p + start//2+e)
     value = words.to(tl.bfloat16, bitcast=True)
-    tl.store(OutK + dest*512+e, value, e < 512)
-    tl.store(OutV + dest*512+e-512, value, e >= 512)
+    if ScratchK is not None:
+        slot = tl.where(dest >= 0, dest, -1-dest)
+        OutK = tl.where(dest >= 0, OutK, ScratchK)
+        OutV = tl.where(dest >= 0, OutV, ScratchV)
+    else:
+        slot = dest
+    tl.store(OutK + slot*512+e, value, e < 512)
+    tl.store(OutV + slot*512+e-512, value, e >= 512)
 
 
 @triton.jit(do_not_specialize=["N"])

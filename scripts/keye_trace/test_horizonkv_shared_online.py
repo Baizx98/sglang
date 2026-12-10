@@ -13,7 +13,13 @@ import torch
 from sglang.srt.layers.attention.keye_topk import shared_turn_gpu
 
 
-def run(device, selector, packed_rank):
+def host_demand_count(cache, lanes):
+    if cache.compact_host:
+        return int(cache.counters[2])
+    return sum(int((plan[0][:lanes] >= 0).sum()) for plan in (cache.direct, cache.bypass))
+
+
+def run(device, selector, packed_rank, compact_host=False):
     batch, topk, width, capacity = 2, 2048, 8, 64
     payload = torch.arange(256, dtype=torch.float32)[:, None, None].expand(-1, 1, 16).contiguous()
     host = (payload, payload + 512)
@@ -23,7 +29,8 @@ def run(device, selector, packed_rank):
                     for _ in range(2))
     for ranked in (False, True):
         cache = shared_turn_gpu.SharedLiveCache(host, capacity, batch, width, scratch,
-                                                ranked=ranked, selector=selector, packed_rank=packed_rank)
+                                                ranked=ranked, selector=selector, packed_rank=packed_rank,
+                                                compact_host=compact_host)
         previous = {}
         for tick, current in enumerate((np.arange(64), np.arange(128), np.arange(64, 85), np.arange(155))):
             if tick == 3:
@@ -55,7 +62,7 @@ def run(device, selector, packed_rank):
             for source, resident, staging in zip(host, cache.resident, scratch, strict=True):
                 values = torch.cat((resident, staging))[positions].cpu()
                 torch.testing.assert_close(values, source[required], rtol=0, atol=0)
-            h2d = sum(int((plan[0] >= 0).sum()) for plan in (cache.direct, cache.bypass))
+            h2d = host_demand_count(cache, ids.size)
             assert h2d == len(best.keys() - previous.keys() - actual_prefetch)
             assert int((cache.promote[0] >= 0).sum()) == len(expected.keys() & best.keys() & actual_prefetch)
             cache.finish()
@@ -248,7 +255,7 @@ def check_bucket_random(device, packed_rank):
         np.testing.assert_array_equal(np.flatnonzero(cache.keep.cpu().numpy()), np.sort(positions[limit]))
 
 
-def replay_tape(device, path, steps, selector, packed_rank):
+def replay_tape(device, path, steps, selector, packed_rank, compact_host=False):
     from horizonkv_mrc_rank_hysteresis import counter
     from horizonkv_mrc_replay import compile_native, read_shadow
 
@@ -265,7 +272,7 @@ def replay_tape(device, path, steps, selector, packed_rank):
             for arm in ("incumbent", "incumbent-rank-bin32"):
                 cache = shared_turn_gpu.SharedLiveCache(
                     host, 6144, 4, 512, scratch, ranked=(arm == "incumbent-rank-bin32"),
-                    selector=selector, packed_rank=packed_rank,
+                    selector=selector, packed_rank=packed_rank, compact_host=compact_host,
                 )
                 reference = truth(6144, arm)
                 for tick in range(min(steps, len(reference))):
@@ -281,8 +288,7 @@ def replay_tape(device, path, steps, selector, packed_rank):
                         actual = torch.cat((resident, staging))[placement[valid]].cpu()
                         torch.testing.assert_close(actual, source[demand[valid].cpu()], rtol=0, atol=0)
                     prefetch_rows = int((cache.prefetch[0][:predicted.numel()] >= 0).sum())
-                    demand_rows = sum(int((plan[0][:demand.numel()] >= 0).sum())
-                                      for plan in (cache.direct, cache.bypass))
+                    demand_rows = host_demand_count(cache, demand.numel())
                     assert (prefetch_rows, demand_rows) == tuple(reference[tick, [2, 4]])
                     cache.finish()
                     print(arm, tick, prefetch_rows, demand_rows, flush=True)
@@ -294,6 +300,7 @@ if __name__ == "__main__":
     parser.add_argument("--steps", type=int, default=4)
     parser.add_argument("--selector", choices=("topk", "bucket"), default="topk")
     parser.add_argument("--packed-rank", action="store_true")
+    parser.add_argument("--compact-host", action="store_true")
     parser.add_argument("--async-prefetch", action="store_true",
                         help="Also probe a separate prefetch stream")
     cfg = parser.parse_args()
@@ -302,9 +309,9 @@ if __name__ == "__main__":
 
     def check(device):
         if cfg.tape:
-            replay_tape(device, cfg.tape, cfg.steps, cfg.selector, cfg.packed_rank)
+            replay_tape(device, cfg.tape, cfg.steps, cfg.selector, cfg.packed_rank, cfg.compact_host)
         else:
-            run(device, cfg.selector, cfg.packed_rank)
+            run(device, cfg.selector, cfg.packed_rank, cfg.compact_host)
             check_interleaved_layers(device, cfg.selector, cfg.packed_rank)
             if cfg.async_prefetch:
                 if device == "cpu":

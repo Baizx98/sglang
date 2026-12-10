@@ -29,7 +29,8 @@ CAPACITY = 6144
 WIDTH = 512
 MODES = ("serial", "async", "async-late-join", "async-pooled-512", "async-pooled-1024",
          "ready-late-join")
-PACKED_MODES = ("async-packed", "ready-packed", "async-packed-pooled-512")
+PACKED_MODES = ("async-packed", "ready-packed", "async-packed-pooled-512", "async-packed-compact")
+COMPACT_MODES = ("async-raw-compact", "async-packed-compact", "async-raw-compact-rebate")
 PREFIX_MODES = ("async-pooled-512-prefix", "async-packed-pooled-512")
 POOLED_BUDGET = {"async-pooled-512": 512, "async-pooled-1024": 1024,
                  **dict.fromkeys(PREFIX_MODES, 512)}
@@ -37,9 +38,10 @@ POOLED_BUDGET = {"async-pooled-512": 512, "async-pooled-1024": 1024,
 
 @triton.jit
 def copy_blocked_history(Blob, Bases, Masks, Table, RawK, RawV, Lengths, Src, Dst, K, V,
-                         N, MAXLEN: tl.constexpr, ROW: tl.constexpr,
-                         REM: tl.constexpr, SIDE: tl.constexpr):
-    for index in range(tl.program_id(0), N, tl.num_programs(0)):
+                         Count, MAXLEN: tl.constexpr, ROW: tl.constexpr,
+                         REM: tl.constexpr, SIDE: tl.constexpr, ScratchK=None, ScratchV=None):
+    n = Count if ScratchK is None else tl.load(Count + 2)
+    for index in range(tl.program_id(0), n, tl.num_programs(0)):
         row = tl.load(Src + index)
         if row >= 0:
             if row % MAXLEN == tl.load(Lengths + row // MAXLEN) - 1:
@@ -47,10 +49,16 @@ def copy_blocked_history(Blob, Bases, Masks, Table, RawK, RawV, Lengths, Src, Ds
                 # not contain its KV for the replayed target hidden state.
                 dest = tl.load(Dst + index)
                 dim = tl.arange(0, ROW // 2)
-                tl.store(K + dest * (ROW // 2) + dim, tl.load(RawK + row * (ROW // 2) + dim))
-                tl.store(V + dest * (ROW // 2) + dim, tl.load(RawV + row * (ROW // 2) + dim))
+                out_k, out_v, slot = K, V, dest
+                if ScratchK is not None:
+                    out_k = tl.where(dest >= 0, K, ScratchK)
+                    out_v = tl.where(dest >= 0, V, ScratchV)
+                    slot = tl.where(dest >= 0, dest, -1 - dest)
+                tl.store(out_k + slot * (ROW // 2) + dim, tl.load(RawK + row * (ROW // 2) + dim))
+                tl.store(out_v + slot * (ROW // 2) + dim, tl.load(RawV + row * (ROW // 2) + dim))
             else:
-                read_record(Blob, Bases, Table, Src, Dst, K, V, index, True, ROW, REM, SIDE, Masks)
+                read_record(Blob, Bases, Table, Src, Dst, K, V, index, True, ROW, REM, SIDE,
+                            Masks, ScratchK, ScratchV)
 
 
 class PackedHistory:
@@ -76,6 +84,13 @@ class PackedHistory:
             *plan, *dest, size, self.maxlen, ELEMENTS, ESCAPES, ESCAPE_START, num_warps=4
         )
 
+    def copy_compacted(self, raw, resident, scratch, plan, counts, size):
+        copy_blocked_history[(min(size, 336),)](
+            self.source, self.bases, self.masks, self.table, *raw, self.lengths,
+            *plan, *resident, counts, self.maxlen, ELEMENTS, ESCAPES, ESCAPE_START,
+            *scratch, num_warps=4
+        )
+
 
 class PackedCache(SharedLiveCache):
     def __init__(self, *args, history, **kwargs):
@@ -88,9 +103,13 @@ class PackedCache(SharedLiveCache):
         else:
             super()._copy(source, dest, plan, size)
 
+    def _copy_compacted_host(self, size):
+        plan = self.direct[0], self.bypass[0]
+        self.history.copy_compacted(self.host, self.resident, self.scratch, plan, self.counters, size)
+
 
 class Pair:
-    def __init__(self, source, target, candidate_width, mode, history=None):
+    def __init__(self, source, target, candidate_width, mode, history=None, directory_credit=0):
         self.source, self.target = source, target
         self.width = candidate_width
         self.mode = mode
@@ -98,6 +117,7 @@ class Pair:
         self.pooled = POOLED_BUDGET.get(mode, 0)
         data = target.data
         assert data.batch == 4
+        capacity = CAPACITY + (triton.cdiv(directory_credit, 2048) if mode.endswith("-rebate") else 0)
         self.budget = (PrefetchBudget(data.batch, self.width - 1, self.pooled, data.lengths.device)
                        if mode in PREFIX_MODES else None)
         host = tuple(x.flatten(0, 1) for x in (data.hostk, data.hostv))
@@ -107,14 +127,16 @@ class Pair:
         self.prediction_stream = None if mode == "serial" else torch.cuda.Stream()
         self.copy_stream = torch.cuda.Stream()
         self.published = torch.cuda.Event()
-        cache = dict(ranked=False, selector="bucket", prefetch_stream=self.copy_stream, packed_rank=True)
-        shape = (host, CAPACITY, data.batch, WIDTH, scratch)
+        cache = dict(ranked=False, selector="bucket", prefetch_stream=self.copy_stream, packed_rank=True,
+                     compact_host=mode in COMPACT_MODES)
+        shape = (host, capacity, data.batch, WIDTH, scratch)
         self.cache = PackedCache(*shape, history=history, **cache) if history is not None else SharedLiveCache(*shape, **cache)
         seed = []
         for r, rid in enumerate(data.frame["request_ids"]):
             preceding = max(data.prior[rid], key=lambda x: x[0])[1]
             # A common starting state from each request's last actual demand.
-            seed.extend((int(i) + r * data.maxlen) for i in preceding[:CAPACITY // data.batch]
+            per_request = capacity // data.batch + int(r < capacity % data.batch)
+            seed.extend((int(i) + r * data.maxlen) for i in preceding[:per_request]
                         if 0 <= int(i) < int(data.lengths[r]) - 1)
         assert len(set(seed)) == len(seed)
         self.initial = torch.tensor(seed, device="cuda", dtype=torch.int64)
@@ -206,6 +228,48 @@ class Pair:
                 self.target.stage_events.append((label, self.timeline[a], self.timeline[b]))
         return result
 
+
+def interleaved_times(engines, repeats):
+    """Capture once per mode and compare all modes within each timing round."""
+    graphs = {}
+    for mode, engine in engines.items():
+        require_exclusive_device()
+        for _ in range(3):
+            engine.reset()
+            engine.run()
+        torch.cuda.synchronize()
+        engine.reset()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = engine.run()
+        graphs[mode] = graph, (engine.indices, engine.target.last_topk, *output)
+    rng = np.random.default_rng(20261210)
+    modes = list(engines)
+    samples = {name: [] for name in modes}
+    reference = None
+    for trial in range(-5, repeats):
+        require_exclusive_device()
+        for index in rng.permutation(len(modes)):
+            mode = modes[index]
+            engines[mode].reset()
+            graph, output = graphs[mode]
+            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            start.record()
+            graph.replay()
+            end.record()
+            end.synchronize()
+            if trial >= 0:
+                samples[mode].append(start.elapsed_time(end) * 1000)
+            elif trial == -5:
+                if reference is None:
+                    reference = tuple(value.clone() for value in output)
+                else:
+                    assert all(torch.equal(actual, expected)
+                               for actual, expected in zip(output, reference, strict=True))
+    require_exclusive_device()
+    return samples
+
+
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -216,13 +280,17 @@ def main():
     parser.add_argument("--width", type=int, choices=(3072, 8192), default=3072)
     parser.add_argument("--repeats", type=int, default=11)
     parser.add_argument("--min-step", type=int, default=8)
-    parser.add_argument("--modes", nargs="+", choices=(*MODES, *PACKED_MODES, "async-pooled-512-prefix"),
+    parser.add_argument("--modes", nargs="+", choices=(*MODES, *PACKED_MODES,
+                        "async-raw-compact", "async-raw-compact-rebate", "async-pooled-512-prefix"),
                         default=MODES)
     parser.add_argument("--tables", type=Path, help="BF16 exponent tables for compressed modes")
     parser.add_argument("--functional", action="store_true", help="Verify eager and graph behavior on L40S")
+    parser.add_argument("--interleaved", action="store_true", help="Randomize mode order within each timing round")
     args = parser.parse_args()
-    if any(mode in PACKED_MODES for mode in args.modes) and args.tables is None:
+    if any(mode in PACKED_MODES or mode.endswith("-rebate") for mode in args.modes) and args.tables is None:
         parser.error("Compressed modes require --tables")
+    if args.interleaved and args.functional:
+        parser.error("Interleaved measurements require the A6000 timing mode")
     if not args.functional:
         require_exclusive_device()
     config = initialize()
@@ -245,6 +313,12 @@ def main():
     packed = None if args.tables is None else PackedHistory(
         target_data, np.load(args.tables)[f"layer{args.layer:02d}"]
     )
+    engines = {
+        mode: Pair(source, target, args.width, mode,
+                   packed if mode in PACKED_MODES else None, 0 if packed is None else packed.bytes)
+        for mode in args.modes
+    }
+    samples = interleaved_times(engines, args.repeats) if args.interleaved else {}
     output, indices, candidates = None, None, None
     rows, phases = [], []
     for mode in args.modes:
@@ -252,7 +326,7 @@ def main():
             require_exclusive_device()
         print(mode, source_data.lengths.tolist(), a["steps"], flush=True)
         history = packed if mode in PACKED_MODES else None
-        engine = Pair(source, target, args.width, mode, history)
+        engine = engines[mode]
         if args.functional:
             engine.reset()
             engine.run()
@@ -268,7 +342,7 @@ def main():
             results = tuple(x.clone() for x in captured)
         else:
             measured, results = graph_measure(
-                engine.run, engine.reset, (source, target), repeats=args.repeats
+                engine.run, engine.reset, (source, target), repeats=0 if samples else args.repeats
             )
         engine.reset()
         engine.run()
@@ -279,17 +353,22 @@ def main():
             assert all(torch.equal(x, y) for x, y in zip(output, results, strict=True))
             assert torch.equal(indices, target.last_topk) and torch.equal(candidates, engine.indices)
         pf = engine.cache.prefetch[0][:(engine.pooled or 4 * WIDTH)].cpu().numpy()
-        demand = np.concatenate([plan[0][:4 * 2048].cpu().numpy()
-                                 for plan in (engine.cache.direct, engine.cache.bypass)])
+        if engine.cache.compact_host:
+            demand = engine.cache.direct[0][:int(engine.cache.counters[2])].cpu().numpy()
+        else:
+            demand = np.concatenate([plan[0][:4 * 2048].cpu().numpy()
+                                     for plan in (engine.cache.direct, engine.cache.bypass)])
         pf, demand = pf[pf >= 0], demand[demand >= 0]
         pb = len(pf) * 2048 if history is None else int(history.sizes[pf].sum())
         db = len(demand) * 2048 if history is None else int(history.sizes[demand].sum())
-        for trial, time in enumerate(measured["elapsed_us"]):
+        for trial, time in enumerate(samples.get(mode, measured["elapsed_us"])):
             rows.append(dict(mode=mode, trial=trial, elapsed_us=time, prefetched_rows=len(pf),
                              demand_rows=len(demand), prefetch_bytes=pb, demand_bytes=db,
-                             codec_metadata_bytes=0 if history is None else history.bytes))
+                             persistent_rows=engine.cache.capacity,
+                             cache_metadata_bytes=engine.cache.metadata_bytes,
+                             codec_metadata_bytes=0 if history is None else history.bytes,
+                             target_kv_data_bytes=sum(t.nbytes for t in (*engine.cache.resident, *engine.cache.scratch))))
         phases.extend(dict(mode=mode, **r) for r in measured["probe_component_spans"])
-        del engine
     if args.functional:
         export(args.out / "gpu-functional.csv", rows)
     else:
@@ -305,6 +384,7 @@ def main():
         working_kv_bytes=(2048 + WIDTH) * 4 * 2048,
         table_sha256=None if args.tables is None else digest(args.tables),
         functional_only=args.functional,
+        interleaved=args.interleaved, seed=20261210 if args.interleaved else None,
         scope="Source compute uses captured native selection, target projects and reranks real candidates.",
     ))
 
