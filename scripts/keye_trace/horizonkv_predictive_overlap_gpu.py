@@ -126,9 +126,56 @@ class PackedCache(SharedLiveCache):
                                     size, self.demand_ctas)
 
 
+class ResidentSeed:
+    def __init__(self, cache, data, host):
+        self.cache = cache
+        ids = []
+        for r, rid in enumerate(data.frame["request_ids"]):
+            preceding = max(data.prior[rid], key=lambda x: x[0])[1]
+            per_request = cache.capacity // data.batch + int(r < cache.capacity % data.batch)
+            ids.extend(int(i) + r * data.maxlen for i in preceding[:per_request]
+                       if 0 <= int(i) < int(data.lengths[r]) - 1)
+        assert len(set(ids)) == len(ids)
+        indices = torch.tensor(ids, dtype=torch.int64)
+        self.rows = indices.cuda()
+        self.slots = torch.arange(len(ids), device="cuda", dtype=torch.int32)
+        self.payload = tuple(x[indices].cuda() for x in host)
+
+    def reset(self):
+        self.cache.reset()
+        self.cache.map.index_copy_(0, self.rows, self.slots)
+        self.cache.slots[:len(self.rows)].copy_(self.rows)
+        self.cache.last[:len(self.rows)].fill_(-1)
+        for resident, initial in zip(self.cache.resident, self.payload, strict=True):
+            resident[:len(self.rows)].copy_(initial)
+
+
+class HostSource:
+    """Resolve the source layer's captured current Top-k through live raw host KV."""
+
+    def __init__(self, data):
+        host = tuple(x.flatten(0, 1) for x in (data.hostk, data.hostv))
+        # Reserve the minimum supported prefetch bank. No source prefetch is issued.
+        scratch_rows = data.batch * (2048 + 1) - CAPACITY
+        scratch = tuple(torch.empty((scratch_rows, *x.shape[1:]), device="cuda", dtype=x.dtype)
+                        for x in host)
+        self.cache = SharedLiveCache(host, CAPACITY, data.batch, 1, scratch, ranked=False,
+                                     selector="bucket", packed_rank=True, compact_host=True)
+        self.seed = ResidentSeed(self.cache, data, host)
+
+    def invalidate(self, current):
+        self.cache.invalidate(current)
+
+    @property
+    def working_bytes(self):
+        return sum(t.nbytes for t in (*self.cache.resident, *self.cache.scratch)) + self.cache.metadata_bytes
+
+
 class Pair:
-    def __init__(self, source, target, candidate_width, mode, history=None, directory_credit=0):
+    def __init__(self, source, target, candidate_width, mode, history=None, directory_credit=0,
+                 host_source=None):
         self.source, self.target = source, target
+        self.host_source = host_source
         self.width = candidate_width
         self.mode = mode
         self.late_join = mode not in (*SERIAL_MODES, "async")
@@ -158,17 +205,7 @@ class Pair:
             self.cache = (PackedCache(*shape, scratch, history=history,
                                       demand_ctas=PACKED_CTA_MODES.get(mode, 336), **cache) if history is not None
                           else SharedLiveCache(*shape, scratch, **cache))
-        seed = []
-        for r, rid in enumerate(data.frame["request_ids"]):
-            preceding = max(data.prior[rid], key=lambda x: x[0])[1]
-            # A common starting state from each request's last actual demand.
-            per_request = capacity // data.batch + int(r < capacity % data.batch)
-            seed.extend((int(i) + r * data.maxlen) for i in preceding[:per_request]
-                        if 0 <= int(i) < int(data.lengths[r]) - 1)
-        assert len(set(seed)) == len(seed)
-        self.initial = torch.tensor(seed, device="cuda", dtype=torch.int64)
-        self.slots = torch.arange(len(seed), device="cuda", dtype=torch.int32)
-        self.payload = tuple(x[torch.tensor(seed)].cuda() for x in host)
+        self.seed = ResidentSeed(self.cache, data, host)
         self.frozen = self.predict(source.last_attention_input) if mode.startswith("ready-") else None
         self.timeline = None
 
@@ -177,12 +214,9 @@ class Pair:
         self.target.reset()
         if self.swap_arena is not None:
             self.swap_arena.reset()
-        self.cache.reset()
-        self.cache.map.index_copy_(0, self.initial, self.slots)
-        self.cache.slots[:len(self.initial)].copy_(self.initial)
-        self.cache.last[:len(self.initial)].fill_(-1)
-        for resident, initial in zip(self.cache.resident, self.payload, strict=True):
-            resident[:len(self.initial)].copy_(initial)
+        self.seed.reset()
+        if self.host_source is not None:
+            self.host_source.seed.reset()
 
     def predict(self, previous_hidden):
         data = self.target.data
@@ -248,7 +282,7 @@ class Pair:
 
     def run(self):
         trigger = LATE_PREDICTION_MODES.get(self.mode, "input_norm")
-        h, residual = self.source.forward(on_input=self.issue, on_input_at=trigger)
+        h, residual = self.source.forward(on_input=self.issue, on_input_at=trigger, shared=self.host_source)
         result = self.target.forward(h, residual, get_candidates=self.candidates, shared=self)
         if self.target.record_stages:
             for label, a, b in (
@@ -332,6 +366,8 @@ def main():
     parser.add_argument("--functional", action="store_true", help="Verify eager and graph behavior on L40S")
     parser.add_argument("--interleaved", action="store_true", help="Randomize mode order within each timing round")
     parser.add_argument("--paired-phases", action="store_true", help="Probe a separate interleaved graph per mode")
+    parser.add_argument("--source-host", action="store_true",
+                        help="Resolve the source layer's captured Top-k with live raw host demand")
     args = parser.parse_args()
     if any(mode in PACKED_MODES or mode.endswith("-rebate") for mode in args.modes) and args.tables is None:
         parser.error("Compressed modes require --tables")
@@ -353,11 +389,23 @@ def main():
     assert a["request_ids"] == b["request_ids"] and a["steps"] == b["steps"]
     source_data, target_data = (ReplayData(args.capture, stream, frame)
                                 for stream, frame in zip(frames, (a, b), strict=True))
-    source = ReplayLayer(load_layer(config, layers[0]), source_data, "h-native")
+    source = ReplayLayer(load_layer(config, layers[0]), source_data, "shared" if args.source_host else "h-native")
     source.fixed_topk = a["topk"].cuda()
     target = ReplayLayer(load_layer(config, layers[1]), target_data, "shared")
+    host_source = HostSource(source_data) if args.source_host else None
     source.reset()
-    source.forward()
+    if host_source is not None:
+        host_source.seed.reset()
+        cache_output = source.forward(shared=host_source)
+        source.k, source.v = (x.flatten(0, 1).cuda() for x in (source_data.hostk, source_data.hostv))
+        source.mode = "h-native"
+        source.reset()
+        reference = source.forward()
+        assert all(torch.equal(a, b) for a, b in zip(cache_output, reference, strict=True))
+        source.k = source.v = None
+        source.mode = "shared"
+    else:
+        source.forward()
     histories = {}
     if args.tables is not None:
         with np.load(args.tables) as tables:
@@ -370,7 +418,8 @@ def main():
     directory_credit = next(iter(histories.values())).bytes if histories else 0
     engines = {
         mode: Pair(source, target, args.width, mode,
-                   histories[mode in SCATTER_MODES] if mode in PACKED_MODES else None, directory_credit)
+                   histories[mode in SCATTER_MODES] if mode in PACKED_MODES else None,
+                   directory_credit, host_source)
         for mode in args.modes
     }
     samples, _ = interleaved_times(engines, args.repeats) if args.interleaved else ({}, [])
@@ -418,6 +467,7 @@ def main():
         pf, demand = pf[pf >= 0], demand[demand >= 0]
         pb = len(pf) * 2048 if history is None else int(history.sizes[pf].sum())
         db = len(demand) * 2048 if history is None else int(history.sizes[demand].sum())
+        source_db = (0 if host_source is None else int(host_source.cache.counters[2]) * 2048)
         promotions = int((engine.cache.promote[0][:4 * 2048] >= 0).sum())
         buffers = (*engine.cache.resident, *engine.cache.scratch)
         if engine.swap_arena is not None:
@@ -425,6 +475,7 @@ def main():
         for trial, time in enumerate(samples.get(mode, measured["elapsed_us"])):
             rows.append(dict(mode=mode, trial=trial, elapsed_us=time, prefetched_rows=len(pf),
                              demand_rows=len(demand), prefetch_bytes=pb, demand_bytes=db,
+                             source_demand_bytes=source_db,
                              persistent_rows=engine.cache.capacity,
                              cache_metadata_bytes=engine.cache.metadata_bytes,
                              codec_metadata_bytes=0 if history is None else history.bytes,
@@ -454,6 +505,8 @@ def main():
         functional_only=args.functional,
         interleaved=args.interleaved, seed=20261210 if args.interleaved else None,
         paired_phases=args.paired_phases,
+        source_host=args.source_host,
+        source_kv_hbm_bytes=(source.k.nbytes + source.v.nbytes if host_source is None else host_source.working_bytes),
         scope="Source compute uses captured native selection, target projects and reranks real candidates.",
     ))
 
