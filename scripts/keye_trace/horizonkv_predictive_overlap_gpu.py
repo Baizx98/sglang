@@ -169,11 +169,12 @@ class HostSource:
 
     def __init__(self, data):
         host = tuple(x.flatten(0, 1) for x in (data.hostk, data.hostv))
-        # Reserve the minimum supported prefetch bank. No source prefetch is issued.
-        scratch_rows = data.batch * (2048 + 1) - CAPACITY
+        # The target may write the first bank while the source reads its bypass.
+        # Both layers use the same bypass only after the prior attention completes.
+        scratch_rows = data.batch * (2048 + WIDTH) - CAPACITY
         scratch = tuple(torch.empty((scratch_rows, *x.shape[1:]), device="cuda", dtype=x.dtype)
                         for x in host)
-        self.cache = SharedLiveCache(host, CAPACITY, data.batch, 1, scratch, ranked=False,
+        self.cache = SharedLiveCache(host, CAPACITY, data.batch, WIDTH, scratch, ranked=False,
                                      selector="bucket", packed_rank=True, compact_host=True)
         self.seed = ResidentSeed(self.cache, data, host)
 
@@ -182,7 +183,7 @@ class HostSource:
 
     @property
     def working_bytes(self):
-        return sum(t.nbytes for t in (*self.cache.resident, *self.cache.scratch)) + self.cache.metadata_bytes
+        return sum(t.nbytes for t in self.cache.resident) + self.cache.metadata_bytes
 
 
 class Pair:
@@ -215,8 +216,9 @@ class Pair:
             )
             self.cache = SlotSwapCache(*shape, self.swap_arena, 0, **cache)
         else:
-            scratch = tuple(torch.empty((scratch_rows, 4, 128), device="cuda", dtype=torch.bfloat16)
-                            for _ in range(2))
+            scratch = (host_source.cache.scratch if host_source is not None else
+                       tuple(torch.empty((scratch_rows, 4, 128), device="cuda", dtype=torch.bfloat16)
+                             for _ in range(2)))
             self.cache = (PackedCache(*shape, scratch, history=history,
                                       demand_ctas=PACKED_CTA_MODES.get(mode, 336), **cache) if history is not None
                           else SharedLiveCache(*shape, scratch, **cache))
@@ -459,6 +461,8 @@ def main():
         parser.error("Paired phase probes require interleaved measurements")
     if args.pcie_rounds < 0 or (args.pcie_rounds and not args.interleaved):
         parser.error("PCIe samples require an interleaved benchmark and a nonnegative round count")
+    if args.source_host and any(mode in SWAP_MODES for mode in args.modes):
+        parser.error("The host source uses a shared bypass, which is separate from the slot-swap experiment")
     if not args.functional:
         require_exclusive_device()
     config = initialize()
@@ -597,6 +601,7 @@ def main():
         pcie_rounds=args.pcie_rounds,
         source_host=args.source_host,
         source_kv_hbm_bytes=(source.k.nbytes + source.v.nbytes if host_source is None else host_source.working_bytes),
+        source_shared_scratch_bytes=(0 if host_source is None else sum(t.nbytes for t in host_source.cache.scratch)),
         scope="Source compute uses captured native selection, target projects and reranks real candidates.",
     ))
 
