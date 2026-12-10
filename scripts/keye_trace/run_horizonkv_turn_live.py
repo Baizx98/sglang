@@ -107,6 +107,8 @@ def launch(root, mode, cfg, schedule):
         opts["KEYE_HORIZON_LOOKAHEAD_PROFILE"] = "1"
         opts["KEYE_RESCORE_USE_LAYERS"] = ",".join(map(str, range(1, 48)))
         opts["KEYE_RESCORE_CANDIDATE_K"] = str(cfg.candidate_width)
+    if cfg.gpu_writeback:
+        opts["KEYE_HORIZON_GPU_WRITEBACK"] = "1"
     if cfg.shared_staging:
         opts["KEYE_HORIZON_TURN_COMPACT"] = "1"
     if cfg.dynamic:
@@ -355,6 +357,8 @@ def main():
                    help="Deterministic device-side selector for --ranked-admission")
     p.add_argument("--lookahead-execution", choices=("serial", "async"),
                    help="Produce the candidate list one layer early and consume it in target rerank")
+    p.add_argument("--gpu-writeback", action="store_true",
+                   help="Write decode Main KV to pinned host rows from the device")
     p.add_argument("--candidate-width", type=int, choices=(3072, 8192), default=3072)
     p.add_argument("--startup-timeout", type=float, default=720,
                    help="Maximum seconds to wait for the model worker")
@@ -371,6 +375,8 @@ def main():
         p.error("Selector, prefetch and rank options require --ranked-admission")
     if cfg.lookahead_execution and not cfg.async_prefetch:
         p.error("--lookahead-execution requires --async-prefetch")
+    if cfg.gpu_writeback and not cfg.ranked_admission:
+        p.error("--gpu-writeback requires --ranked-admission")
     if cfg.ranked_admission and (
         not cfg.device_cache or cfg.defer_eviction or cfg.shared_staging or not 0 < cfg.capacity <= 2048
     ):
@@ -417,6 +423,8 @@ def main():
     if cfg.lookahead_execution:
         frozen["lookahead_execution"] = cfg.lookahead_execution
         frozen["candidate_width"] = cfg.candidate_width
+    if cfg.gpu_writeback:
+        frozen["gpu_writeback"] = True
     if cfg.gpu_uuid != GPUS[0]:
         frozen["gpu_uuid"] = cfg.gpu_uuid
     frozen_path = cfg.out/"frozen.json"
@@ -435,6 +443,8 @@ def main():
             p.error("Existing experiment uses a different prefetch stream mode")
         if previous.get("packed_rank", False) != cfg.packed_rank:
             p.error("Existing experiment uses a different rank encoding")
+        if cfg.mode != "audit" and previous.get("gpu_writeback", False) != cfg.gpu_writeback:
+            p.error("Existing experiment uses a different writeback path")
         # Startup timeout does not affect requests, runtime or GPU allocation.
         comparable = {k for k in frozen if k != "startup_timeout"}
         if cfg.mode == "audit":
