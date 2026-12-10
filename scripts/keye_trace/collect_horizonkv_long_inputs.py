@@ -59,6 +59,7 @@ def main():
     parser.add_argument("--layers", type=int, nargs="+", default=(1, 12, 24, 36, 47))
     parser.add_argument("--steps", type=int, default=40)
     parser.add_argument("--port", type=int, default=31121)
+    parser.add_argument("--startup-timeout", type=int, default=900)
     parser.add_argument("--single-l40s", action="store_true")
     parser.add_argument("--quiet-notify", action="store_true")
     args = parser.parse_args()
@@ -80,12 +81,14 @@ def main():
                "--disable-cuda-graph", "--disable-custom-all-reduce", "--disable-radix-cache",
                "--disable-overlap-schedule", "--dtype", "bfloat16", "--random-seed", "20261014"]
     if args.single_l40s:
-        command.extend(("--cpu-offload-gb", "34"))
+        command.extend(("--cpu-offload-gb", "34", "--skip-server-warmup"))
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=",".join(gpus), KEYE_SM80_DSA="1",
                KEYE_SM80_EXACT_TOPK="1", KEYE_LAYER_REPLAY_DIR=str(root / "fixtures"),
                KEYE_LAYER_REPLAY_LAYERS=",".join(map(str, args.layers)),
                KEYE_LAYER_REPLAY_STEPS=str(args.steps),
                OMP_NUM_THREADS="4", OPENBLAS_NUM_THREADS="4", PYTHONUNBUFFERED="1")
+    if args.single_l40s:
+        env["SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION"] = "false"
     save(root / "long-capture-command.json", dict(command=command, gpus=gpus, layers=args.layers, steps=args.steps,
          source_commit=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip(),
          timing_evidence=False))
@@ -95,9 +98,9 @@ def main():
             server = subprocess.Popen(command, env=env, cwd=REPO, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         update(root, phase="loading_long_input_model", child_pid=server.pid, total_waves=len(manifest["waves"]),
                detail="单请求长输入采集，无性能测量。")
-        deadline = time.time() + 900
+        deadline = time.monotonic() + args.startup_timeout
         url = f"http://127.0.0.1:{args.port}"
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             if server.poll() is not None:
                 raise RuntimeError(f"long input server exited {server.returncode}")
             try:
