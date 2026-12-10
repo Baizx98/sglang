@@ -191,10 +191,12 @@ class SharedLiveCache:
         self.prefetch_joined = False
         self.phase_events = None
         self.scratch = scratch
+        self.attention_scratch = scratch
         self.banks = [None] if banks is None else banks
         if not 0 <= bank < len(self.banks):
             raise ValueError("Invalid shared prefetch bank index")
         self.bank = bank
+        self.physical_prefetch_slots = None
         self.prefetch_offset = bank * self.prefetch_rows
         self.bypass_offset = len(self.banks) * self.prefetch_rows
         required = self.bypass_offset + self.demand_rows - capacity
@@ -272,7 +274,7 @@ class SharedLiveCache:
                 raise RuntimeError("Shared prefetch bank is still owned by another layer")
             self.banks[self.bank] = self
             mark_prefetch[(triton.cdiv(count, 256),)](
-                ids, self.map, *self.prefetch, count, self.rows, 256,
+                ids, self.map, *self.prefetch, count, self.rows, 256, self.physical_prefetch_slots,
             )
             if self.prefetch_stream is None:
                 self._copy_prefetch(count)
@@ -299,6 +301,22 @@ class SharedLiveCache:
         grid = (min(triton.cdiv(size, 8), 336),)
         copy_compact_raw[grid](*self.host, *self.resident, *self.scratch,
                                self.direct[0], self.bypass[0], self.counters, self.head_width, 8)
+
+    def _route_payload(self, ids, n, grid):
+        if self.compact_host:
+            self._copy_compacted_host(n)
+        else:
+            self._copy(self.host, self.resident, self.direct, n)
+            self._copy(self.host, self.scratch, self.bypass, n)
+        self._join_profiled_prefetch()
+        lookup_demand[grid](ids, self.map, self.selected, n, 256)
+
+    def _join_profiled_prefetch(self):
+        if self.phase_events is not None:
+            self.phase_events["join_begin"].record()
+        self._join_prefetch()
+        if self.phase_events is not None:
+            self.phase_events["join_end"].record()
 
     def stage(self, ids):
         if self.n or not 0 < ids.shape[0] <= self.batch or ids.shape[1] != 2048:
@@ -335,17 +353,7 @@ class SharedLiveCache:
             self.map, self.slots, self.last, *self.direct, *self.bypass, *self.promote,
             self.capacity, self.prefetch_offset, self.bypass_offset, 256, self.compact_host,
         )
-        if self.compact_host:
-            self._copy_compacted_host(n)
-        else:
-            self._copy(self.host, self.resident, self.direct, n)
-            self._copy(self.host, self.scratch, self.bypass, n)
-        if self.phase_events is not None:
-            self.phase_events["join_begin"].record()
-        self._join_prefetch()
-        if self.phase_events is not None:
-            self.phase_events["join_end"].record()
-        lookup_demand[grid](ids, self.map, self.selected, n, 256)
+        self._route_payload(ids, n, grid)
         self.n = n
         return self.selected[:n].view_as(ids)
 
@@ -353,7 +361,7 @@ class SharedLiveCache:
         n = self.n
         if not n:
             raise RuntimeError("No staged shared-cache attention")
-        self._copy(self.scratch, self.resident, self.promote, n)
+        self._promote(n)
         publish_admissions[(triton.cdiv(n, 256),)](self.missing, self.direct[1], self.map, n, 256)
         if self.pending:
             clear_prefetch[(triton.cdiv(self.pending, 256),)](
@@ -362,3 +370,6 @@ class SharedLiveCache:
             self.banks[self.bank] = None
         self.n = self.pending = 0
         self.tick += 1
+
+    def _promote(self, n):
+        self._copy(self.scratch, self.resident, self.promote, n)

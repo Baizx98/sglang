@@ -18,7 +18,8 @@ from .turn_gpu import (
 
 
 @triton.jit
-def mark_prefetch(Ids, Map, HostSrc, Dest, N, NROWS: tl.constexpr, BLOCK: tl.constexpr):
+def mark_prefetch(Ids, Map, HostSrc, Dest, N, NROWS: tl.constexpr, BLOCK: tl.constexpr,
+                  PhysicalSlots=None):
     lane = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     row = tl.load(Ids + lane, lane < N, -1)
     valid = (lane < N) & (row >= 0)
@@ -27,7 +28,8 @@ def mark_prefetch(Ids, Map, HostSrc, Dest, N, NROWS: tl.constexpr, BLOCK: tl.con
                              sem="relaxed")
     miss = valid & (previous == -1)
     tl.store(HostSrc + lane, tl.where(miss, row, -1), lane < N)
-    tl.store(Dest + lane, lane, lane < N)
+    dest = lane if PhysicalSlots is None else tl.load(PhysicalSlots + lane, lane < N, 0)
+    tl.store(Dest + lane, dest, lane < N)
 
 
 @triton.jit

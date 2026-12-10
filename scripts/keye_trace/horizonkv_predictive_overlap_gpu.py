@@ -20,6 +20,7 @@ from horizonkv_packed_row_gpu import read_record
 from run_horizonkv_turn_live import L40S
 from sglang.srt.layers.attention.keye_topk.ampere_indexer import keye_indexer_score_paged
 from sglang.srt.layers.attention.keye_topk.predictive_prefetch_budget import PrefetchBudget
+from sglang.srt.layers.attention.keye_topk.shared_slot_swap import SlotSwapArena, SlotSwapCache
 from sglang.srt.layers.attention.keye_topk.shared_turn_gpu import SharedLiveCache
 from sglang.srt.layers.attention.keye_topk.turn_gpu import PinnedPointer, invalidate
 from sglang.srt.layers.attention.nsa.transform_index import transform_index_page_table_decode
@@ -34,6 +35,7 @@ PACKED_MODES = ("async-packed", "ready-packed", "async-packed-pooled-512",
 COMPACT_MODES = ("async-raw-compact", "async-packed-compact", "async-raw-compact-rebate",
                  "ready-raw-compact", "ready-packed-compact")
 PREFIX_MODES = ("async-pooled-512-prefix", "async-packed-pooled-512")
+SWAP_MODES = ("async-swap", "ready-swap")
 POOLED_BUDGET = {"async-pooled-512": 512, "async-pooled-1024": 1024,
                  **dict.fromkeys(PREFIX_MODES, 512)}
 
@@ -124,15 +126,23 @@ class Pair:
                        if mode in PREFIX_MODES else None)
         host = tuple(x.flatten(0, 1) for x in (data.hostk, data.hostv))
         scratch_rows = data.batch * (2048 + WIDTH) - CAPACITY
-        scratch = tuple(torch.empty((scratch_rows, 4, 128), device="cuda", dtype=torch.bfloat16)
-                        for _ in range(2))
         self.prediction_stream = None if mode == "serial" else torch.cuda.Stream()
         self.copy_stream = torch.cuda.Stream()
         self.published = torch.cuda.Event()
         cache = dict(ranked=False, selector="bucket", prefetch_stream=self.copy_stream, packed_rank=True,
                      compact_host=mode in COMPACT_MODES)
-        shape = (host, capacity, data.batch, WIDTH, scratch)
-        self.cache = PackedCache(*shape, history=history, **cache) if history is not None else SharedLiveCache(*shape, **cache)
+        self.swap_arena = None
+        shape = host, capacity, data.batch, WIDTH
+        if mode in SWAP_MODES:
+            self.swap_arena = SlotSwapArena(
+                1, capacity, data.batch, WIDTH, 1, (4, 128), torch.bfloat16, "cuda"
+            )
+            self.cache = SlotSwapCache(*shape, self.swap_arena, 0, **cache)
+        else:
+            scratch = tuple(torch.empty((scratch_rows, 4, 128), device="cuda", dtype=torch.bfloat16)
+                            for _ in range(2))
+            self.cache = (PackedCache(*shape, scratch, history=history, **cache) if history is not None
+                          else SharedLiveCache(*shape, scratch, **cache))
         seed = []
         for r, rid in enumerate(data.frame["request_ids"]):
             preceding = max(data.prior[rid], key=lambda x: x[0])[1]
@@ -150,6 +160,8 @@ class Pair:
     def reset(self):
         self.source.reset()
         self.target.reset()
+        if self.swap_arena is not None:
+            self.swap_arena.reset()
         self.cache.reset()
         self.cache.map.index_copy_(0, self.initial, self.slots)
         self.cache.slots[:len(self.initial)].copy_(self.initial)
@@ -282,7 +294,7 @@ def main():
     parser.add_argument("--width", type=int, choices=(3072, 8192), default=3072)
     parser.add_argument("--repeats", type=int, default=11)
     parser.add_argument("--min-step", type=int, default=8)
-    parser.add_argument("--modes", nargs="+", choices=(*MODES, *PACKED_MODES,
+    parser.add_argument("--modes", nargs="+", choices=(*MODES, *PACKED_MODES, *SWAP_MODES,
                         "async-raw-compact", "async-raw-compact-rebate", "ready-raw-compact",
                         "async-pooled-512-prefix"),
                         default=MODES)
@@ -364,13 +376,20 @@ def main():
         pf, demand = pf[pf >= 0], demand[demand >= 0]
         pb = len(pf) * 2048 if history is None else int(history.sizes[pf].sum())
         db = len(demand) * 2048 if history is None else int(history.sizes[demand].sum())
+        promotions = int((engine.cache.promote[0][:4 * 2048] >= 0).sum())
+        buffers = (*engine.cache.resident, *engine.cache.scratch)
+        if engine.swap_arena is not None:
+            buffers = engine.swap_arena.kv
         for trial, time in enumerate(samples.get(mode, measured["elapsed_us"])):
             rows.append(dict(mode=mode, trial=trial, elapsed_us=time, prefetched_rows=len(pf),
                              demand_rows=len(demand), prefetch_bytes=pb, demand_bytes=db,
                              persistent_rows=engine.cache.capacity,
                              cache_metadata_bytes=engine.cache.metadata_bytes,
                              codec_metadata_bytes=0 if history is None else history.bytes,
-                             target_kv_data_bytes=sum(t.nbytes for t in (*engine.cache.resident, *engine.cache.scratch))))
+                             bank_address_bytes=0 if engine.swap_arena is None else engine.cache.physical_prefetch_slots.nbytes,
+                             promotion_rows=promotions,
+                             promotion_d2d_rows=promotions if engine.swap_arena is None else 0,
+                             target_kv_data_bytes=sum(t.nbytes for t in buffers)))
         phases.extend(dict(mode=mode, **r) for r in measured["probe_component_spans"])
     if args.functional:
         export(args.out / "gpu-functional.csv", rows)

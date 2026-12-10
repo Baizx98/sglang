@@ -11,6 +11,7 @@ import numpy as np
 import torch
 
 from sglang.srt.layers.attention.keye_topk import shared_turn_gpu
+from sglang.srt.layers.attention.keye_topk.shared_slot_swap import SlotSwapArena, SlotSwapCache
 
 
 def host_demand_count(cache, lanes):
@@ -77,21 +78,26 @@ def run(device, selector, packed_rank, compact_host=False):
             previous = expected
 
 
-def check_interleaved_layers(device, selector, packed_rank, prefetch_stream=None):
+def check_interleaved_layers(device, selector, packed_rank, prefetch_stream=None, swap_slots=False):
     capacity, topk, width = 2, 2048, 4
     payload = torch.arange(32, dtype=torch.float32).view(-1, 1, 1)
     scratch = tuple(torch.empty((2 * width + topk - capacity, 1, 1), device=device)
                     for _ in range(2))
     owners = [None, None]
+    arena = SlotSwapArena(3, capacity, 1, width, 2, (1, 1), payload.dtype, device) if swap_slots else None
+    if arena is not None:
+        owners = arena.banks
     caches, hosts = [], []
     for layer in range(3):
         host = (payload + 1024 * layer, payload + 1024 * layer + 64)
         if device == "cuda":
             host = tuple(x.pin_memory() for x in host)
-        caches.append(shared_turn_gpu.SharedLiveCache(
-            host, capacity, 1, width, scratch, ranked=True, banks=owners, bank=layer % 2, selector=selector,
-            prefetch_stream=prefetch_stream, packed_rank=packed_rank,
-        ))
+        options = dict(ranked=True, bank=layer % 2, selector=selector,
+                       prefetch_stream=prefetch_stream, packed_rank=packed_rank)
+        cache = (SlotSwapCache(host, capacity, 1, width, arena, layer, **options) if swap_slots
+                 else shared_turn_gpu.SharedLiveCache(host, capacity, 1, width, scratch,
+                                                     banks=owners, **options))
+        caches.append(cache)
         hosts.append(host)
 
     predicted = torch.tensor([1, 2, 3, 4], dtype=torch.int32, device=device)
@@ -118,7 +124,8 @@ def check_interleaved_layers(device, selector, packed_rank, prefetch_stream=None
         positions = cache.stage(demand)[valid]
         selected = demand[valid].cpu()
         for expected, persistent, staged in zip(hosts[layer], cache.resident, scratch, strict=True):
-            values = torch.cat((persistent, staged))[positions].cpu()
+            backing = persistent if swap_slots else torch.cat((persistent, staged))
+            values = backing[positions].cpu()
             torch.testing.assert_close(values, expected[selected], rtol=0, atol=0)
         if layer == 1:
             assert any(2 in plan[0].tolist() for plan in (cache.direct, cache.bypass)), (
@@ -129,6 +136,9 @@ def check_interleaved_layers(device, selector, packed_rank, prefetch_stream=None
             # Overwrite one bank while the other layer still owns its data.
             caches[2].issue(predicted)
     assert owners == [None, None]
+    if arena is not None:
+        assert torch.equal(arena.addresses.sort().values,
+                           torch.arange(arena.bypass_base, device=device, dtype=torch.int32))
 
 
 def check_prefetch_dependencies(selector, packed_rank):
@@ -255,7 +265,7 @@ def check_bucket_random(device, packed_rank):
         np.testing.assert_array_equal(np.flatnonzero(cache.keep.cpu().numpy()), np.sort(positions[limit]))
 
 
-def replay_tape(device, path, steps, selector, packed_rank, compact_host=False):
+def replay_tape(device, path, steps, selector, packed_rank, compact_host=False, swap_slots=False):
     from horizonkv_mrc_rank_hysteresis import counter
     from horizonkv_mrc_replay import compile_native, read_shadow
 
@@ -270,10 +280,13 @@ def replay_tape(device, path, steps, selector, packed_rank, compact_host=False):
         scratch = tuple(torch.empty((4096, 1, 1), device=device) for _ in range(2))
         with np.load(path, allow_pickle=False) as raw:
             for arm in ("incumbent", "incumbent-rank-bin32"):
-                cache = shared_turn_gpu.SharedLiveCache(
-                    host, 6144, 4, 512, scratch, ranked=(arm == "incumbent-rank-bin32"),
-                    selector=selector, packed_rank=packed_rank, compact_host=compact_host,
-                )
+                options = dict(ranked=arm == "incumbent-rank-bin32", selector=selector,
+                               packed_rank=packed_rank, compact_host=compact_host)
+                if swap_slots:
+                    arena = SlotSwapArena(1, 6144, 4, 512, 1, (1, 1), rows.dtype, device)
+                    cache = SlotSwapCache(host, 6144, 4, 512, arena, 0, **options)
+                else:
+                    cache = shared_turn_gpu.SharedLiveCache(host, 6144, 4, 512, scratch, **options)
                 reference = truth(6144, arm)
                 for tick in range(min(steps, len(reference))):
                     writes, predicted, demand = (
@@ -285,7 +298,8 @@ def replay_tape(device, path, steps, selector, packed_rank, compact_host=False):
                     placement = cache.stage(demand)
                     valid = demand >= 0
                     for source, resident, staging in zip(host, cache.resident, scratch, strict=True):
-                        actual = torch.cat((resident, staging))[placement[valid]].cpu()
+                        backing = resident if swap_slots else torch.cat((resident, staging))
+                        actual = backing[placement[valid]].cpu()
                         torch.testing.assert_close(actual, source[demand[valid].cpu()], rtol=0, atol=0)
                     prefetch_rows = int((cache.prefetch[0][:predicted.numel()] >= 0).sum())
                     demand_rows = host_demand_count(cache, demand.numel())
@@ -301,18 +315,24 @@ if __name__ == "__main__":
     parser.add_argument("--selector", choices=("topk", "bucket"), default="topk")
     parser.add_argument("--packed-rank", action="store_true")
     parser.add_argument("--compact-host", action="store_true")
+    parser.add_argument("--swap-prefetch-slots", action="store_true")
     parser.add_argument("--async-prefetch", action="store_true",
                         help="Also probe a separate prefetch stream")
     cfg = parser.parse_args()
     if cfg.steps < 1:
         parser.error("--steps must be positive")
+    if cfg.compact_host and cfg.swap_prefetch_slots:
+        parser.error("Slot exchange needs lane-wise placement")
 
     def check(device):
         if cfg.tape:
-            replay_tape(device, cfg.tape, cfg.steps, cfg.selector, cfg.packed_rank, cfg.compact_host)
+            replay_tape(device, cfg.tape, cfg.steps, cfg.selector, cfg.packed_rank,
+                        cfg.compact_host, cfg.swap_prefetch_slots)
         else:
             run(device, cfg.selector, cfg.packed_rank, cfg.compact_host)
             check_interleaved_layers(device, cfg.selector, cfg.packed_rank)
+            if cfg.swap_prefetch_slots:
+                check_interleaved_layers(device, cfg.selector, cfg.packed_rank, swap_slots=True)
             if cfg.async_prefetch:
                 if device == "cpu":
                     check_prefetch_dependencies(cfg.selector, cfg.packed_rank)

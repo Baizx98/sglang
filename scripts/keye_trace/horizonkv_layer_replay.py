@@ -327,7 +327,7 @@ class ReplayLayer:
                 )
                 slots = shared.cache.stage(physical.contiguous())
                 cachek, cachev = shared.cache.resident
-                scratch = shared.cache.scratch
+                scratch = shared.cache.attention_scratch
             elif self.mode == "h-native":
                 slots = transform_index_page_table_decode(page_table=data.page_table,
                                                           topk_indices=indices, page_size=1)
