@@ -10,6 +10,20 @@ from .turn_gpu import PinnedPointer, copy_rows, invalidate
 
 
 @triton.jit
+def write_host_rows(Slots, K, V, HostK, HostV,
+                    K0: tl.constexpr, K1: tl.constexpr, V0: tl.constexpr, V1: tl.constexpr,
+                    WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    slot = tl.load(Slots + row).to(tl.int64)
+    col = tl.arange(0, BLOCK)
+    valid = col < WIDTH
+    k = tl.load(K + row * K0 + col * K1, valid, 0)
+    v = tl.load(V + row * V0 + col * V1, valid, 0)
+    tl.store(HostK + slot * WIDTH + col, k, valid)
+    tl.store(HostV + slot * WIDTH + col, v, valid)
+
+
+@triton.jit
 def register_demands(Ids, Map, Last, Missing, Origins, N, Tick,
                      ROWS: tl.constexpr, MARKER: tl.constexpr, PACKED: tl.constexpr,
                      FOLD_RANK: tl.constexpr, BLOCK: tl.constexpr):
@@ -258,12 +272,24 @@ class SharedLiveCache:
         if self.n:
             raise RuntimeError("Cannot replace KV while attention is reading it")
         if rows.numel():
-            # HostLayer writes the CPU payload only after synchronizing its
-            # D2H on the current stream. Order that write after any UVA read.
+            # A writer can replace the same pinned row the copy stream reads.
+            # Order either the CPU assignment or the device write after UVA.
             self._join_prefetch()
             invalidate[(triton.cdiv(rows.numel(), 256),)](
                 rows, self.map, self.slots, rows.numel(), 256,
             )
+
+    def write_decode_rows(self, slots, k, v):
+        if slots.numel() == 0:
+            return
+        slots = slots.reshape(-1).contiguous()
+        self.invalidate(slots)
+        k = k.reshape(slots.numel(), self.head_width)
+        v = v.reshape(slots.numel(), self.head_width)
+        write_host_rows[(slots.numel(),)](
+            slots, k, v, *self.host, *k.stride(), *v.stride(), self.head_width,
+            triton.next_power_of_2(self.head_width),
+        )
 
     def issue(self, ids):
         count = ids.numel()

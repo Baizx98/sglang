@@ -808,9 +808,12 @@ class KeyeSparseAttnBackend(AttentionBackend):
             )
             component = "kv_d2h_writeback" if storage_mode() != "hbm" else "kv_buffer_write"
             with span(forward_batch, layer.layer_id, component, bytes=k.numel()*k.element_size()+v.numel()*v.element_size()):
-                forward_batch.token_to_kv_pool.set_kv_buffer(
-                    layer, cache_loc, k, v, layer.k_scale, layer.v_scale
-                )
+                store = getattr(pool, "horizon_store", None)
+                if (store is not None and store.gpu_writeback
+                        and layer.k_scale is None and layer.v_scale is None):
+                    store.write_decode(layer.layer_id, cache_loc, k, v)
+                else:
+                    pool.set_kv_buffer(layer, cache_loc, k, v, layer.k_scale, layer.v_scale)
 
         metadata = self.forward_metadata
         q = q.view(-1, self.num_q_heads, self.head_dim)

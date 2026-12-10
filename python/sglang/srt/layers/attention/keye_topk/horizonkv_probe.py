@@ -648,6 +648,9 @@ class HostStore:
         self.profile_prediction = os.getenv("KEYE_HORIZON_LOOKAHEAD_PROFILE") == "1"
         self.trace_prefetch = bool(os.getenv("KEYE_HORIZON_PROBE_DIR"))
         self.prediction_stream = None
+        self.gpu_writeback = os.getenv("KEYE_HORIZON_GPU_WRITEBACK") == "1"
+        if self.gpu_writeback and not ranked_staging:
+            raise ValueError("GPU HostStore writeback requires shared admission")
         if self.early_candidates:
             if (execution not in {"serial", "async"} or not ranked_staging
                     or not os.getenv("KEYE_RESCORE_USE_LAYERS", "").strip()
@@ -752,6 +755,14 @@ class HostStore:
         slots = target.write(loc.long() if target.gpu is not None else loc.long().cpu(),k,v)
         if self.trace_physical:
             emit(dict(kind="physical_write", layer_id=layer, _row_arrays={"slots": slots}))
+
+    def write_decode(self, layer, loc, k, v):
+        target = self.layers[layer - self.start_layer]
+        if k.dtype != target.k.dtype or v.dtype != target.v.dtype:
+            raise ValueError("Horizon host prototype requires native KV dtype")
+        target.shared_cache.write_decode_rows(loc, k, v)
+        if self.trace_physical:
+            emit(dict(kind="physical_write", layer_id=layer, _row_arrays={"slots": loc.cpu()}))
 
     def begin_decode_probe(self):
         if not os.getenv("KEYE_HORIZON_PROBE_DIR"):
