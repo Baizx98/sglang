@@ -56,10 +56,21 @@ def prepare_fixed_records(words, table):
 
 class MutableRows:
     def __init__(self, words, np_table, device):
-        records, masks = prepare_fixed_records(words, np_table)
+        # Encode a bounded chunk into the pinned arena so initialization needs
+        # only one full-size fixed-stride host allocation.
+        rows = len(words)
+        storage = torch.empty((rows, RAW_BYTES), dtype=torch.uint8, pin_memory=True)
+        host = storage.numpy()
+        masks = np.empty(triton.cdiv(rows, 32), dtype=np.uint32)
+        chunk_rows = 8192
+        for begin in range(0, rows, chunk_rows):
+            end = min(begin + chunk_rows, rows)
+            records, raw_flags = prepare_fixed_records(words[begin:end], np_table)
+            host[begin:end] = records
+            masks[begin // 32:triton.cdiv(end, 32)] = raw_flags
         palette = np.full((len(np_table), 256), 15, dtype=np.uint8)
         np.put_along_axis(palette, np_table[:, :15], np.broadcast_to(np.arange(15), (len(np_table), 15)), axis=1)
-        self.blob = PinnedPointer(torch.from_numpy(records).pin_memory())
+        self.blob = PinnedPointer(storage)
         self.table = torch.as_tensor(np_table, device=device)
         self.masks = torch.as_tensor(masks, device=device)
         self.palette = torch.as_tensor(palette, device=device)
