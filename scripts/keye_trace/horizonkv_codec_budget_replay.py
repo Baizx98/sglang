@@ -13,7 +13,9 @@ import numpy as np
 from horizonkv_activation_cache import digest, export, save
 from horizonkv_mrc_rank_hysteresis import counter
 from horizonkv_mrc_replay import compile_native, make_tape
-from horizonkv_packed_row import DIRECTORY_BLOCK, ELEMENTS, PACKED_BYTES, RAW_BYTES, bf16_words, encode
+from horizonkv_packed_row import (
+    DIRECTORY_BLOCK, ELEMENTS, PACKED_BYTES, RAW_BYTES, SCATTER_ESCAPES, bf16_words, encode,
+)
 from horizonkv_predictive_prefetch_cut import load_wave
 from horizonkv_mrc_rerank_order import CANDIDATE_WIDTHS, COHORTS
 from horizonkv_mrc_staging_budget import CAP, FIRST, PREFETCH_ROWS
@@ -115,10 +117,14 @@ def sample_payloads(capture, tables):
                             bf16_words(torch.cat((first[field][ids], second[field][ids]), dim=1))
                             for field in ("main_k", "main_v")
                         ], axis=1).reshape(-1, ELEMENTS)
-                        _, _, size, _ = encode(words, codebooks[f"layer{layer:02d}"])
+                        _, _, size, escapes = encode(words, codebooks[f"layer{layer:02d}"])
+                        scatter_rows = int((escapes <= SCATTER_ESCAPES).sum())
                         output.append(dict(group=group["label"], wave=wave, layer=layer, sample=sample,
                                            context=length, rows=len(size), packed_rows=int((size==PACKED_BYTES).sum()),
-                                           codec_bytes=int(size.sum()), raw_bytes=len(size)*RAW_BYTES))
+                                           codec_bytes=int(size.sum()), raw_bytes=len(size)*RAW_BYTES,
+                                           zero_escape_rows=int((escapes == 0).sum()),
+                                           scatter_packed_rows=scatter_rows,
+                                           scatter_codec_bytes=scatter_rows * PACKED_BYTES + (len(size) - scatter_rows) * RAW_BYTES))
     return output
 
 
