@@ -19,7 +19,7 @@ POLICIES = {"lru": 0, "incumbent": 1, "rerank-order": 2, "lfu4": 5, "lfu16": 6,
             "early-row": 8, "full-order-covered": 2, "rerank-order-bin32": 2}
 
 
-def load_request(path, request_id, layer, prompt, base):
+def load_request_arrays(path, request_id, layer, prompt):
     source = load_chunk(path)
     assert source["request_id"] == request_id and source["target_layer_id"] == layer
     assert source["exact_main"] and not source["prediction_uses_current_key"]
@@ -35,6 +35,11 @@ def load_request(path, request_id, layer, prompt, base):
     assert np.all(candidates[:, :max(CANDIDATE_WIDTHS)] >= 0)
     assert np.all(candidates[:, :max(CANDIDATE_WIDTHS)] <= current)
     assert np.all(np.diff(np.sort(candidates[:, :max(CANDIDATE_WIDTHS)], axis=1), axis=1) > 0)
+    return candidates, scores, exact, current
+
+
+def load_request(path, request_id, layer, prompt, base):
+    candidates, scores, exact, current = load_request_arrays(path, request_id, layer, prompt)
     rank = np.zeros((len(exact), prompt + 64), dtype=np.uint16)
     np.put_along_axis(rank, exact, np.broadcast_to(np.arange(2048, 0, -1), exact.shape), axis=1)
     possible = {}
