@@ -30,10 +30,11 @@ CAPACITY = 6144
 WIDTH = 512
 MODES = ("serial", "async", "async-late-join", "async-pooled-512", "async-pooled-1024",
          "ready-late-join")
+PACKED_CTA_MODES = {f"async-packed-compact-cta{ctas}": ctas for ctas in (84, 168, 672, 1344)}
 PACKED_MODES = ("async-packed", "ready-packed", "async-packed-pooled-512",
-                "async-packed-compact", "ready-packed-compact")
+                "async-packed-compact", "ready-packed-compact", *PACKED_CTA_MODES)
 COMPACT_MODES = ("async-raw-compact", "async-packed-compact", "async-raw-compact-rebate",
-                 "ready-raw-compact", "ready-packed-compact")
+                 "ready-raw-compact", "ready-packed-compact", *PACKED_CTA_MODES)
 PREFIX_MODES = ("async-pooled-512-prefix", "async-packed-pooled-512")
 SWAP_MODES = ("async-swap", "ready-swap")
 POOLED_BUDGET = {"async-pooled-512": 512, "async-pooled-1024": 1024,
@@ -88,8 +89,8 @@ class PackedHistory:
             *plan, *dest, size, self.maxlen, ELEMENTS, ESCAPES, ESCAPE_START, num_warps=4
         )
 
-    def copy_compacted(self, raw, resident, scratch, plan, counts, size):
-        copy_blocked_history[(min(size, 336),)](
+    def copy_compacted(self, raw, resident, scratch, plan, counts, size, demand_ctas):
+        copy_blocked_history[(min(size, demand_ctas),)](
             self.source, self.bases, self.masks, self.table, *raw, self.lengths,
             *plan, *resident, counts, self.maxlen, ELEMENTS, ESCAPES, ESCAPE_START,
             *scratch, num_warps=4
@@ -97,9 +98,10 @@ class PackedHistory:
 
 
 class PackedCache(SharedLiveCache):
-    def __init__(self, *args, history, **kwargs):
+    def __init__(self, *args, history, demand_ctas, **kwargs):
         super().__init__(*args, **kwargs)
         self.history = history
+        self.demand_ctas = demand_ctas
 
     def _copy(self, source, dest, plan, size):
         if source is self.host:
@@ -109,7 +111,8 @@ class PackedCache(SharedLiveCache):
 
     def _copy_compacted_host(self, size):
         plan = self.direct[0], self.bypass[0]
-        self.history.copy_compacted(self.host, self.resident, self.scratch, plan, self.counters, size)
+        self.history.copy_compacted(self.host, self.resident, self.scratch, plan, self.counters,
+                                    size, self.demand_ctas)
 
 
 class Pair:
@@ -141,7 +144,8 @@ class Pair:
         else:
             scratch = tuple(torch.empty((scratch_rows, 4, 128), device="cuda", dtype=torch.bfloat16)
                             for _ in range(2))
-            self.cache = (PackedCache(*shape, scratch, history=history, **cache) if history is not None
+            self.cache = (PackedCache(*shape, scratch, history=history,
+                                      demand_ctas=PACKED_CTA_MODES.get(mode, 336), **cache) if history is not None
                           else SharedLiveCache(*shape, scratch, **cache))
         seed = []
         for r, rid in enumerate(data.frame["request_ids"]):
@@ -243,7 +247,7 @@ class Pair:
         return result
 
 
-def interleaved_times(engines, repeats):
+def interleaved_times(engines, repeats, *, phase_events=False):
     """Capture once per mode and compare all modes within each timing round."""
     graphs = {}
     for mode, engine in engines.items():
@@ -254,19 +258,28 @@ def interleaved_times(engines, repeats):
         torch.cuda.synchronize()
         engine.reset()
         graph = torch.cuda.CUDAGraph()
+        runners = engine.source, engine.target
+        for runner in runners:
+            runner.stage_events = []
+            runner.record_stages = phase_events
         with torch.cuda.graph(graph):
             output = engine.run()
-        graphs[mode] = graph, (engine.indices, engine.target.last_topk, *output)
+        events = [(runner.layer.layer_id, name, start, end) for runner in runners
+                  for name, start, end in runner.stage_events]
+        for runner in runners:
+            runner.record_stages = False
+        graphs[mode] = graph, (engine.indices, engine.target.last_topk, *output), events
     rng = np.random.default_rng(20261210)
     modes = list(engines)
     samples = {name: [] for name in modes}
+    phases = []
     reference = None
     for trial in range(-5, repeats):
         require_exclusive_device()
         for index in rng.permutation(len(modes)):
             mode = modes[index]
             engines[mode].reset()
-            graph, output = graphs[mode]
+            graph, output, events = graphs[mode]
             start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
             start.record()
             graph.replay()
@@ -274,6 +287,11 @@ def interleaved_times(engines, repeats):
             end.synchronize()
             if trial >= 0:
                 samples[mode].append(start.elapsed_time(end) * 1000)
+                phases.extend(dict(mode=mode, trial=trial, layer=layer, component=name,
+                                   start_us=start.elapsed_time(begin) * 1000,
+                                   end_us=start.elapsed_time(finish) * 1000,
+                                   stream_span_us=begin.elapsed_time(finish) * 1000)
+                              for layer, name, begin, finish in events)
             elif trial == -5:
                 if reference is None:
                     reference = tuple(value.clone() for value in output)
@@ -281,7 +299,7 @@ def interleaved_times(engines, repeats):
                     assert all(torch.equal(actual, expected)
                                for actual, expected in zip(output, reference, strict=True))
     require_exclusive_device()
-    return samples
+    return samples, phases
 
 
 @torch.inference_mode()
@@ -301,11 +319,14 @@ def main():
     parser.add_argument("--tables", type=Path, help="BF16 exponent tables for compressed modes")
     parser.add_argument("--functional", action="store_true", help="Verify eager and graph behavior on L40S")
     parser.add_argument("--interleaved", action="store_true", help="Randomize mode order within each timing round")
+    parser.add_argument("--paired-phases", action="store_true", help="Probe a separate interleaved graph per mode")
     args = parser.parse_args()
     if any(mode in PACKED_MODES or mode.endswith("-rebate") for mode in args.modes) and args.tables is None:
         parser.error("Compressed modes require --tables")
     if args.interleaved and args.functional:
         parser.error("Interleaved measurements require the A6000 timing mode")
+    if args.paired_phases and not args.interleaved:
+        parser.error("Paired phase probes require interleaved measurements")
     if not args.functional:
         require_exclusive_device()
     config = initialize()
@@ -333,7 +354,9 @@ def main():
                    packed if mode in PACKED_MODES else None, 0 if packed is None else packed.bytes)
         for mode in args.modes
     }
-    samples = interleaved_times(engines, args.repeats) if args.interleaved else {}
+    samples, _ = interleaved_times(engines, args.repeats) if args.interleaved else ({}, [])
+    probe_samples, paired_phases = (interleaved_times(engines, args.repeats, phase_events=True)
+                                    if args.paired_phases else ({}, []))
     output, indices, candidates = None, None, None
     rows, phases = [], []
     for mode in args.modes:
@@ -397,6 +420,10 @@ def main():
         require_exclusive_device()
         export(args.out / "gpu-timings.csv", rows)
         export(args.out / "gpu-phases.csv", phases)
+        if paired_phases:
+            export(args.out / "gpu-paired-phases.csv", paired_phases)
+            export(args.out / "gpu-probe-timings.csv", [dict(mode=mode, trial=t, elapsed_us=elapsed)
+                   for mode, times in probe_samples.items() for t, elapsed in enumerate(times)])
     save(args.out / "run.json", dict(
         manifest_sha256=digest(args.capture / "fixtures/manifest_rank00.jsonl"),
         commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
@@ -407,6 +434,7 @@ def main():
         table_sha256=None if args.tables is None else digest(args.tables),
         functional_only=args.functional,
         interleaved=args.interleaved, seed=20261210 if args.interleaved else None,
+        paired_phases=args.paired_phases,
         scope="Source compute uses captured native selection, target projects and reranks real candidates.",
     ))
 
