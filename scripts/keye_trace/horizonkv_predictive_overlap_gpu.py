@@ -13,6 +13,7 @@ import triton.language as tl
 from horizonkv_activation_cache import digest, export, save
 from horizonkv_compact_gpu_replay import GPU, require_exclusive_device
 from horizonkv_layer_replay import ReplayData, ReplayLayer, graph_measure, initialize, load_layer, read_frames
+from horizonkv_mutable_host_rows import MutableRows
 from horizonkv_packed_row import (
     ELEMENTS, ESCAPES, ESCAPE_START, bf16_words, block_directory, encode, expand_directory,
 )
@@ -32,6 +33,7 @@ MODES = ("serial", "async", "async-late-join", "async-pooled-512", "async-pooled
          "ready-late-join")
 PACKED_CTA_MODES = {f"async-packed-compact-cta{ctas}": ctas for ctas in (84, 168, 672, 1344)}
 SCATTER_MODES = ("async-packed-scatter", "ready-packed-scatter")
+FIXED_MODES = ("async-packed-fixed", "ready-packed-fixed")
 SERIAL_MODES = ("serial", "serial-packed-compact")
 LATE_PREDICTION_MODES = {
     "async-packed-after-qk": "qk_norm_rope",
@@ -39,10 +41,10 @@ LATE_PREDICTION_MODES = {
 }
 PACKED_MODES = ("async-packed", "ready-packed", "async-packed-pooled-512",
                 "async-packed-compact", "ready-packed-compact", "serial-packed-compact",
-                *PACKED_CTA_MODES, *SCATTER_MODES, *LATE_PREDICTION_MODES)
+                *PACKED_CTA_MODES, *SCATTER_MODES, *FIXED_MODES, *LATE_PREDICTION_MODES)
 COMPACT_MODES = ("async-raw-compact", "async-packed-compact", "async-raw-compact-rebate",
                  "ready-raw-compact", "ready-packed-compact", "serial-packed-compact",
-                 *PACKED_CTA_MODES, *SCATTER_MODES, *LATE_PREDICTION_MODES)
+                 *PACKED_CTA_MODES, *SCATTER_MODES, *FIXED_MODES, *LATE_PREDICTION_MODES)
 PREFIX_MODES = ("async-pooled-512-prefix", "async-packed-pooled-512")
 SWAP_MODES = ("async-swap", "ready-swap")
 POOLED_BUDGET = {"async-pooled-512": 512, "async-pooled-1024": 1024,
@@ -53,12 +55,12 @@ POOLED_BUDGET = {"async-pooled-512": 512, "async-pooled-1024": 1024,
 def copy_blocked_history(Blob, Bases, Masks, Table, RawK, RawV, Lengths, Src, Dst, K, V,
                          Count, MAXLEN: tl.constexpr, ROW: tl.constexpr,
                          REM: tl.constexpr, SIDE: tl.constexpr, ScratchK=None, ScratchV=None,
-                         SCATTER: tl.constexpr=False):
+                         SCATTER: tl.constexpr=False, FIXED: tl.constexpr=False):
     n = Count if ScratchK is None else tl.load(Count + 2)
     for index in range(tl.program_id(0), n, tl.num_programs(0)):
         row = tl.load(Src + index)
         if row >= 0:
-            if row % MAXLEN == tl.load(Lengths + row // MAXLEN) - 1:
+            if not FIXED and row % MAXLEN == tl.load(Lengths + row // MAXLEN) - 1:
                 # The live token was just written. The sealed history does
                 # not contain its KV for the replayed target hidden state.
                 dest = tl.load(Dst + index)
@@ -72,39 +74,48 @@ def copy_blocked_history(Blob, Bases, Masks, Table, RawK, RawV, Lengths, Src, Ds
                 tl.store(out_v + slot * (ROW // 2) + dim, tl.load(RawV + row * (ROW // 2) + dim))
             else:
                 read_record(Blob, Bases, Table, Src, Dst, K, V, index, True, ROW, REM, SIDE,
-                            Masks, ScratchK, ScratchV, SCATTER)
+                            Masks, ScratchK, ScratchV, SCATTER, FIXED)
 
 
 class PackedHistory:
-    def __init__(self, data, table, *, scatter_exceptions=False):
+    def __init__(self, data, table, layout):
         words = np.concatenate([bf16_words(x).reshape(-1, ELEMENTS // 2)
                                 for x in (data.hostk, data.hostv)], axis=1)
-        blob, directory, self.sizes, _ = encode(words, table, scatter_exceptions=scatter_exceptions)
-        bases, masks = block_directory(directory)
-        np.testing.assert_array_equal(expand_directory(bases, masks, len(directory)), directory)
-        self.source = PinnedPointer(torch.from_numpy(blob).pin_memory())
-        self.bases, self.masks, self.table = (torch.as_tensor(x, device="cuda")
-                                              for x in (bases, masks, table))
-        self.bytes = self.bases.nbytes + self.masks.nbytes + self.table.nbytes
+        self.scatter_exceptions = layout != "blocked"
+        self.mutable = MutableRows(words, table, data.lengths.device) if layout == "fixed" else None
+        if self.mutable is None:
+            blob, directory, self.sizes, _ = encode(words, table, scatter_exceptions=self.scatter_exceptions)
+            bases, masks = block_directory(directory)
+            np.testing.assert_array_equal(expand_directory(bases, masks, len(directory)), directory)
+            self.source = PinnedPointer(torch.from_numpy(blob).pin_memory())
+            self.bases, self.masks, self.table = (torch.as_tensor(x, device="cuda")
+                                                  for x in (bases, masks, table))
+            self.bytes = self.bases.nbytes + self.masks.nbytes + self.table.nbytes
+            for row in data.current.tolist():
+                self.sizes[row] = 2048
+        else:
+            self.source, self.masks, self.table = self.mutable.blob, self.mutable.masks, self.mutable.table
+            self.bases = None
+            self.bytes = self.mutable.metadata_bytes
         self.lengths = data.lengths
         self.maxlen = data.maxlen
-        self.scatter_exceptions = scatter_exceptions
-        for row in data.current.tolist():
-            self.sizes[row] = 2048
+
+    def sizes_for(self, rows):
+        return self.sizes[rows] if self.mutable is None else self.mutable.sizes_for(rows)
 
     def copy(self, raw, dest, plan, size, prefetch):
         ctas = min(size, 84 if prefetch else 336)
         copy_blocked_history[(ctas,)](
             self.source, self.bases, self.masks, self.table, *raw, self.lengths,
             *plan, *dest, size, self.maxlen, ELEMENTS, ESCAPES, ESCAPE_START,
-            SCATTER=self.scatter_exceptions, num_warps=4
+            SCATTER=self.scatter_exceptions, FIXED=self.mutable is not None, num_warps=4
         )
 
     def copy_compacted(self, raw, resident, scratch, plan, counts, size, demand_ctas):
         copy_blocked_history[(min(size, demand_ctas),)](
             self.source, self.bases, self.masks, self.table, *raw, self.lengths,
             *plan, *resident, counts, self.maxlen, ELEMENTS, ESCAPES, ESCAPE_START,
-            *scratch, SCATTER=self.scatter_exceptions, num_warps=4
+            *scratch, SCATTER=self.scatter_exceptions, FIXED=self.mutable is not None, num_warps=4
         )
 
 
@@ -176,6 +187,7 @@ class Pair:
                  host_source=None):
         self.source, self.target = source, target
         self.host_source = host_source
+        self.mutable = None if history is None else history.mutable
         self.width = candidate_width
         self.mode = mode
         self.late_join = mode not in (*SERIAL_MODES, "async")
@@ -283,7 +295,9 @@ class Pair:
     def run(self):
         trigger = LATE_PREDICTION_MODES.get(self.mode, "input_norm")
         h, residual = self.source.forward(on_input=self.issue, on_input_at=trigger, shared=self.host_source)
-        result = self.target.forward(h, residual, get_candidates=self.candidates, shared=self)
+        store_current = self.store_packed_current if self.mutable is not None else None
+        result = self.target.forward(h, residual, get_candidates=self.candidates, shared=self,
+                                     store_current=store_current)
         if self.target.record_stages:
             for label, a, b in (
                 ("prefetch_stream", "prefetch_begin", "prefetch_end"),
@@ -291,6 +305,18 @@ class Pair:
             ):
                 self.target.stage_events.append((label, self.timeline[a], self.timeline[b]))
         return result
+
+    def store_packed_current(self, slots, k, v):
+        self.cache.invalidate(slots)
+        self.mutable.write(slots, k, v)
+
+
+def packed_layout(mode):
+    if mode in FIXED_MODES:
+        return "fixed"
+    if mode in SCATTER_MODES:
+        return "scatter"
+    return "blocked"
 
 
 def interleaved_times(engines, repeats, *, phase_events=False):
@@ -410,15 +436,15 @@ def main():
     if args.tables is not None:
         with np.load(args.tables) as tables:
             table = tables[f"layer{args.layer:02d}"]
-        formats = {mode in SCATTER_MODES for mode in args.modes if mode in PACKED_MODES}
+        formats = {packed_layout(mode) for mode in args.modes if mode in PACKED_MODES}
         if not formats and any(mode.endswith("-rebate") for mode in args.modes):
-            formats.add(False)
-        for scatter in sorted(formats):
-            histories[scatter] = PackedHistory(target_data, table, scatter_exceptions=scatter)
-    directory_credit = next(iter(histories.values())).bytes if histories else 0
+            formats.add("blocked")
+        for layout in sorted(formats):
+            histories[layout] = PackedHistory(target_data, table, layout)
+    directory_credit = max((h.bytes for h in histories.values()), default=0)
     engines = {
         mode: Pair(source, target, args.width, mode,
-                   histories[mode in SCATTER_MODES] if mode in PACKED_MODES else None,
+                   histories[packed_layout(mode)] if mode in PACKED_MODES else None,
                    directory_credit, host_source)
         for mode in args.modes
     }
@@ -465,8 +491,8 @@ def main():
             demand = np.concatenate([plan[0][:4 * 2048].cpu().numpy()
                                      for plan in (engine.cache.direct, engine.cache.bypass)])
         pf, demand = pf[pf >= 0], demand[demand >= 0]
-        pb = len(pf) * 2048 if history is None else int(history.sizes[pf].sum())
-        db = len(demand) * 2048 if history is None else int(history.sizes[demand].sum())
+        pb = len(pf) * 2048 if history is None else int(history.sizes_for(pf).sum())
+        db = len(demand) * 2048 if history is None else int(history.sizes_for(demand).sum())
         source_db = (0 if host_source is None else int(host_source.cache.counters[2]) * 2048)
         promotions = int((engine.cache.promote[0][:4 * 2048] >= 0).sum())
         buffers = (*engine.cache.resident, *engine.cache.scratch)
@@ -476,6 +502,8 @@ def main():
             rows.append(dict(mode=mode, trial=trial, elapsed_us=time, prefetched_rows=len(pf),
                              demand_rows=len(demand), prefetch_bytes=pb, demand_bytes=db,
                              source_demand_bytes=source_db,
+                             target_host_record_bytes=(sum(t.tensor.nbytes for t in engine.cache.host)
+                                                       if history is None else history.source.tensor.nbytes),
                              persistent_rows=engine.cache.capacity,
                              cache_metadata_bytes=engine.cache.metadata_bytes,
                              codec_metadata_bytes=0 if history is None else history.bytes,

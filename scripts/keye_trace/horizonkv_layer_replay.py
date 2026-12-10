@@ -255,7 +255,7 @@ class ReplayLayer:
         self.stage_events.append((name, start, end))
 
     def forward(self, hidden=None, residual=None, *, on_input=None, on_input_at="input_norm",
-                get_candidates=None, shared=None):
+                get_candidates=None, shared=None, store_current=None):
         from horizonkv_host_kernels import gather, write_current, update_prefetched_current
         from sglang.srt.layers.attention.keye_topk.ampere_indexer import (
             keye_indexer_score_candidates,
@@ -315,10 +315,13 @@ class ReplayLayer:
                 indices = self.fixed_topk if self.fixed_topk is not None else attn.sa_indexer._topk_sm80(scores, data.lengths)
         self.last_topk = indices
         with self.span("kv_writeback"):
-            targetk, targetv = (self.k, self.v) if self.k is not None else (self.hostk, self.hostv)
-            if shared is not None:
-                shared.invalidate(data.current)
-            write_current(targetk, targetv, k, v, data.lengths, data.maxlen)
+            if store_current is None:
+                targetk, targetv = (self.k, self.v) if self.k is not None else (self.hostk, self.hostv)
+                if shared is not None:
+                    shared.invalidate(data.current)
+                write_current(targetk, targetv, k, v, data.lengths, data.maxlen)
+            else:
+                store_current(data.current, k, v)
             if self.mode == "no-io":
                 update_prefetched_current(self.prefmap, self.prefk, self.prefv,
                                            k, v, data.lengths, data.maxlen, self.topk)

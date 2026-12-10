@@ -51,13 +51,18 @@ def locate_record(Directory, RawMasks, source):
 @triton.jit
 def read_record(Blob, Directory, Table, Src, Dst, OutK, OutV, idx, PACKED:tl.constexpr,
                 ROW:tl.constexpr, REM:tl.constexpr, SIDE:tl.constexpr, RawMasks=None,
-                ScratchK=None, ScratchV=None, SCATTER:tl.constexpr=False):
+                ScratchK=None, ScratchV=None, SCATTER:tl.constexpr=False,
+                FIXED_STRIDE:tl.constexpr=False):
     source = tl.load(Src + idx)
     dest = tl.load(Dst + idx)
     t = tl.arange(0,16)[:,None]
     i = tl.arange(0,64)[None,:]
     e = t*64+i
-    if RawMasks is not None:
+    if FIXED_STRIDE:
+        raw_word = tl.load(RawMasks + source // 32)
+        raw = (raw_word >> (source % 32)) & 1
+        descriptor = source.to(tl.int64) * (ROW * 2) | raw.to(tl.int64)
+    elif RawMasks is not None:
         descriptor = locate_record(Directory, RawMasks, source)
     else:
         descriptor = tl.load(Directory + source) if PACKED else source.to(tl.int64)*(ROW*2)
