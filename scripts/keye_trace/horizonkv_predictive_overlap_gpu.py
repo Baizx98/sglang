@@ -38,10 +38,14 @@ PACKED_CTA_MODES = {f"async-packed-compact-cta{ctas}": ctas for ctas in (84, 168
 SCATTER_MODES = ("async-packed-scatter", "ready-packed-scatter")
 SORT_PREDICT_MODES = ("async-packed-predict-sort", "async-packed-fixed-sort",
                       "async-packed-fixed-sort-after-qk", "async-packed-fixed-sort-after-attention",
-                      "async-packed-fixed-sort-during-gather", "async-packed-fixed-sort-split")
+                      "async-packed-fixed-sort-during-gather", "async-packed-fixed-sort-split",
+                      "async-packed-fixed-sort-main-priority")
 FIXED_MODES = ("async-packed-fixed", "ready-packed-fixed", *SORT_PREDICT_MODES[1:])
 FAST_PREDICT_MODES = {"async-packed-predict64": 64, "async-packed-predict128": 128,
                       "async-packed-predict256": 256, "async-packed-predict512": 512}
+PRIORITY_MODES = ("async-packed-compact-main-priority", "ready-packed-compact-main-priority",
+                  "async-packed-fixed-main-priority", "ready-packed-fixed-main-priority",
+                  "async-packed-fixed-sort-main-priority")
 SERIAL_MODES = ("serial", "serial-packed-compact")
 LATE_PREDICTION_MODES = {
     "async-packed-after-qk": "qk_norm_rope",
@@ -54,11 +58,11 @@ LATE_PREDICTION_MODES = {
 PACKED_MODES = ("async-packed", "ready-packed", "async-packed-pooled-512",
                 "async-packed-compact", "ready-packed-compact", "serial-packed-compact",
                 *PACKED_CTA_MODES, *SCATTER_MODES, *FIXED_MODES, *LATE_PREDICTION_MODES,
-                *FAST_PREDICT_MODES, SORT_PREDICT_MODES[0])
+                *FAST_PREDICT_MODES, SORT_PREDICT_MODES[0], *PRIORITY_MODES)
 COMPACT_MODES = ("async-raw-compact", "async-packed-compact", "async-raw-compact-rebate",
                  "ready-raw-compact", "ready-packed-compact", "serial-packed-compact",
                  *PACKED_CTA_MODES, *SCATTER_MODES, *FIXED_MODES, *LATE_PREDICTION_MODES,
-                 *FAST_PREDICT_MODES, SORT_PREDICT_MODES[0])
+                 *FAST_PREDICT_MODES, SORT_PREDICT_MODES[0], *PRIORITY_MODES)
 PREFIX_MODES = ("async-pooled-512-prefix", "async-packed-pooled-512")
 SWAP_MODES = ("async-swap", "ready-swap")
 POOLED_BUDGET = {"async-pooled-512": 512, "async-pooled-1024": 1024,
@@ -380,11 +384,43 @@ class Pair:
 
 
 def packed_layout(mode):
-    if mode in FIXED_MODES:
+    if mode in FIXED_MODES or (mode in PRIORITY_MODES and "-fixed-" in mode):
         return "fixed"
     if mode in SCATTER_MODES:
         return "scatter"
     return "blocked"
+
+
+class NodePriorityReplay:
+    """Replay a deterministic Torch capture with CUDA kernel node priorities."""
+
+    def __init__(self, graph):
+        import ctypes
+        import weakref
+
+        self.graph = graph
+        runtime = ctypes.CDLL("libcudart.so.13")
+        pointer = ctypes.c_void_p
+        runtime.cudaGraphInstantiateWithFlags.argtypes = (
+            ctypes.POINTER(pointer), pointer, ctypes.c_ulonglong,
+        )
+        runtime.cudaGraphExecDestroy.argtypes = (pointer,)
+        runtime.cudaGraphLaunch.argtypes = pointer, pointer
+        self.launch = runtime.cudaGraphLaunch
+        self.handle = pointer()
+        # cudaGraphInstantiateFlagUseNodePriority preserves captured stream priority.
+        self.check(runtime.cudaGraphInstantiateWithFlags(
+            ctypes.byref(self.handle), graph.raw_cuda_graph(), 8,
+        ))
+        self.release = weakref.finalize(self, runtime.cudaGraphExecDestroy, self.handle)
+
+    @staticmethod
+    def check(status):
+        if status:
+            raise RuntimeError(f"CUDA node-priority graph error {status}")
+
+    def replay(self):
+        self.check(self.launch(self.handle, torch.cuda.current_stream().cuda_stream))
 
 
 def sample_pcie(engines, graphs, rounds, rng):
@@ -447,13 +483,17 @@ def interleaved_times(engines, repeats, *, phase_events=False, pcie_rounds=0):
             engine.run()
         torch.cuda.synchronize()
         engine.reset()
-        graph = torch.cuda.CUDAGraph()
+        use_node_priority = mode in PRIORITY_MODES
+        graph = torch.cuda.CUDAGraph(keep_graph=use_node_priority)
+        stream = torch.cuda.Stream(priority=-1) if use_node_priority else None
         runners = engine.source, engine.target
         for runner in runners:
             runner.stage_events = []
             runner.record_stages = phase_events
-        with torch.cuda.graph(graph):
+        with torch.cuda.graph(graph, stream=stream):
             output = engine.run()
+        if use_node_priority:
+            graph = NodePriorityReplay(graph)
         events = [(runner.layer.layer_id, name, start, end) for runner in runners
                   for name, start, end in runner.stage_events]
         for runner in runners:
@@ -523,6 +563,8 @@ def main():
         parser.error("Interleaved measurements require the A6000 timing mode")
     if args.paired_phases and not args.interleaved:
         parser.error("Paired phase probes require interleaved measurements")
+    if any(mode in PRIORITY_MODES for mode in args.modes) and not args.interleaved:
+        parser.error("Per-node stream priorities require deterministic interleaved CUDA graphs")
     if args.pcie_rounds < 0 or (args.pcie_rounds and not args.interleaved):
         parser.error("PCIe samples require an interleaved benchmark and a nonnegative round count")
     if args.source_host and any(mode in SWAP_MODES for mode in args.modes):
