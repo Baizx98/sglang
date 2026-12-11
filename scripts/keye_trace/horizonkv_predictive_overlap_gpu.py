@@ -60,12 +60,12 @@ POOLED_BUDGET = {"async-pooled-512": 512, "async-pooled-1024": 1024,
 def copy_blocked_history(Blob, Bases, Masks, Table, RawK, RawV, Lengths, Src, Dst, K, V,
                          Count, MAXLEN: tl.constexpr, ROW: tl.constexpr,
                          REM: tl.constexpr, SIDE: tl.constexpr, ScratchK=None, ScratchV=None,
-                         SCATTER: tl.constexpr=False, FIXED: tl.constexpr=False):
+                         SCATTER: tl.constexpr=False):
     n = Count if ScratchK is None else tl.load(Count + 2)
     for index in range(tl.program_id(0), n, tl.num_programs(0)):
         row = tl.load(Src + index)
         if row >= 0:
-            if not FIXED and row % MAXLEN == tl.load(Lengths + row // MAXLEN) - 1:
+            if row % MAXLEN == tl.load(Lengths + row // MAXLEN) - 1:
                 # The live token was just written. The sealed history does
                 # not contain its KV for the replayed target hidden state.
                 dest = tl.load(Dst + index)
@@ -79,7 +79,7 @@ def copy_blocked_history(Blob, Bases, Masks, Table, RawK, RawV, Lengths, Src, Ds
                 tl.store(out_v + slot * (ROW // 2) + dim, tl.load(RawV + row * (ROW // 2) + dim))
             else:
                 read_record(Blob, Bases, Table, Src, Dst, K, V, index, True, ROW, REM, SIDE,
-                            Masks, ScratchK, ScratchV, SCATTER, FIXED)
+                            Masks, ScratchK, ScratchV, SCATTER)
 
 
 class PackedHistory:
@@ -110,17 +110,23 @@ class PackedHistory:
 
     def copy(self, raw, dest, plan, size, prefetch):
         ctas = min(size, 84 if prefetch else 336)
+        if self.mutable is not None:
+            self.mutable.copy(dest, plan, size, ctas=ctas)
+            return
         copy_blocked_history[(ctas,)](
             self.source, self.bases, self.masks, self.table, *raw, self.lengths,
             *plan, *dest, size, self.maxlen, ELEMENTS, ESCAPES, ESCAPE_START,
-            SCATTER=self.scatter_exceptions, FIXED=self.mutable is not None, num_warps=4
+            SCATTER=self.scatter_exceptions, num_warps=4
         )
 
     def copy_compacted(self, raw, resident, scratch, plan, counts, size, demand_ctas):
+        if self.mutable is not None:
+            self.mutable.copy(resident, plan, size, ctas=demand_ctas, scratch=scratch, counts=counts)
+            return
         copy_blocked_history[(min(size, demand_ctas),)](
             self.source, self.bases, self.masks, self.table, *raw, self.lengths,
             *plan, *resident, counts, self.maxlen, ELEMENTS, ESCAPES, ESCAPE_START,
-            *scratch, SCATTER=self.scatter_exceptions, FIXED=self.mutable is not None, num_warps=4
+            *scratch, SCATTER=self.scatter_exceptions, num_warps=4
         )
 
 

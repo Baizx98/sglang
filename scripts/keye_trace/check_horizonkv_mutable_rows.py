@@ -10,8 +10,8 @@ import torch
 
 from horizonkv_compact_gpu_replay import require_exclusive_device
 from horizonkv_mutable_host_rows import MutableRows, prepare_fixed_records
-from horizonkv_packed_row import ELEMENTS, ESCAPES, ESCAPE_START
-from horizonkv_predictive_overlap_gpu import CAPACITY, WIDTH, HostSource, copy_blocked_history
+from horizonkv_packed_row import ELEMENTS
+from horizonkv_predictive_overlap_gpu import CAPACITY, WIDTH, HostSource
 from sglang.srt.layers.attention.keye_topk.shared_turn_gpu import SharedLiveCache
 
 
@@ -68,11 +68,12 @@ def main():
         dest[1::2] = -1 - dest[1::2]
         target = torch.zeros((2, n, width), device="cuda", dtype=torch.bfloat16)
         scratch = torch.zeros_like(target)
-        copy_blocked_history[(16,)](
-            mutable.blob, None, mutable.masks, mutable.table, *target,
-            torch.empty(1, device="cuda", dtype=torch.int32), src, dest, *target,
-            torch.tensor([0, 0, n], device="cuda", dtype=torch.int32), n, ELEMENTS,
-            ESCAPES, ESCAPE_START, *scratch, SCATTER=True, FIXED=True,
+        counts = torch.tensor([0, 0, n], device="cuda", dtype=torch.int32)
+        mutable.copy(tuple(target), (src, dest), n, ctas=16, scratch=tuple(scratch), counts=counts)
+        prefetched = mutable.fetch(src)
+        np.testing.assert_array_equal(
+            torch.cat(prefetched, dim=1).reshape(n, -1).cpu().view(torch.int16).numpy().view(np.uint16),
+            host[selected],
         )
         output = torch.cat(tuple(target), dim=-1).view(torch.int16).cpu().numpy().view(np.uint16)
         output[1::2] = torch.cat(tuple(scratch), dim=-1).view(torch.int16).cpu().numpy().view(np.uint16)[1::2]

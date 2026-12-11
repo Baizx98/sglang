@@ -273,9 +273,20 @@ class TurnResidency:
 
 class HostLayer:
     def __init__(self, size, heads, dim, dtype, device, capacity, prefetch_width=0, *,
-                 shared_staging=None, gross_rows=None, ranked_staging=None):
-        self.k = torch.zeros((size, heads, dim), dtype=dtype, pin_memory=True)
-        self.v = torch.zeros_like(self.k, pin_memory=True)
+                 shared_staging=None, gross_rows=None, ranked_staging=None,
+                 packed_table=None, compact_demand=False):
+        self.rows = size
+        self.dtype = dtype
+        self.row_bytes = 2 * heads * dim * dtype.itemsize
+        self.packed = None
+        if packed_table is None:
+            self.k = torch.zeros((size, heads, dim), dtype=dtype, pin_memory=True)
+            self.v = torch.zeros_like(self.k, pin_memory=True)
+        else:
+            from .packed_host_gpu import PackedHostRows
+
+            self.packed = PackedHostRows(size, packed_table, device)
+            self.k = self.v = None
         self.device = device
         self.capacity = capacity
         self.trace_physical = os.getenv("KEYE_HORIZON_PHYSICAL_TRACE") == "1"
@@ -303,6 +314,8 @@ class HostLayer:
                     selector=os.getenv("KEYE_HORIZON_SHARED_SELECTOR", "topk"),
                     prefetch_stream=prefetch_stream,
                     packed_rank=os.getenv("KEYE_HORIZON_SHARED_PACKED_RANK") == "1",
+                    compact_host=compact_demand,
+                    packed_host=self.packed,
                 )
             elif shared_staging is not None:
                 from .compact_turn_gpu import CompactLiveCache
@@ -327,6 +340,9 @@ class HostLayer:
         self.free = deque(range(self.capacity)) if self.gpu is None else None
 
     def write(self, slots, k, v):
+        if self.packed is not None:
+            self.shared_cache.write_decode_rows(slots, k, v)
+            return slots
         if self.gpu is not None:
             self.gpu.invalidate(slots)
             slots = slots.cpu()
@@ -366,12 +382,15 @@ class HostLayer:
             cache = self.shared_cache
             selected = cache.stage(slots.contiguous())
             k, v = cache.resident
-            counts = None if metadata is None else (
-                sum(int((plan[0][:cache.n] >= 0).sum()) for plan in (cache.direct, cache.bypass)),
-                int((cache.prefetch[0][:cache.pending] >= 0).sum()),
-            )
             if metadata is not None:
+                prefetched = cache.prefetch[0][:cache.pending]
+                demand_rows = (int(cache.counters[2]) if cache.compact_host else
+                               sum(int((plan[0][:cache.n] >= 0).sum()) for plan in (cache.direct, cache.bypass)))
+                counts = demand_rows, int((prefetched >= 0).sum())
                 promotion = {"promotion_copies": int((cache.promote[0][:cache.n] >= 0).sum())}
+                if self.packed is not None:
+                    promotion.update(prefetch_payload_bytes=self.packed.payload_bytes(prefetched),
+                                     demand_payload_bytes=self.packed.payload_bytes(cache.direct[0][:demand_rows]))
         else:
             k, v, selected, counts = self.gpu.stage(slots.contiguous(), *tag, metadata is not None)
         if metadata is not None:
@@ -393,7 +412,7 @@ class HostLayer:
                       logical_selected=len(physical),physical_selected=len(set(physical)),
                       miss_copies=counts[0],prefetch_copies=counts[1],
                       prefetch_candidates=self.gpu_prefetch_fingerprint,staged_rows=slots.numel(),
-                      main_row_bytes=self.k[0].numel()*self.k.element_size()*2,
+                      main_row_bytes=self.row_bytes,
                       topk_by_request={rid:hashlib.sha256(ids.contiguous().numpy().tobytes()).hexdigest()
                          for rid,ids in zip(metadata["request_ids"],logical_slots,strict=True)},**trace,**promotion))
         self.gpu_prefetch_fingerprint = None
@@ -649,8 +668,30 @@ class HostStore:
         self.trace_prefetch = bool(os.getenv("KEYE_HORIZON_PROBE_DIR"))
         self.prediction_stream = None
         self.gpu_writeback = os.getenv("KEYE_HORIZON_GPU_WRITEBACK") == "1"
-        if self.gpu_writeback and not ranked_staging:
-            raise ValueError("GPU HostStore writeback requires shared admission")
+        tables_path = os.getenv("KEYE_HORIZON_PACKED_KV_TABLES")
+        compact_demand = os.getenv("KEYE_HORIZON_COMPACT_DEMAND") == "1"
+        packed_tables = {}
+        requested_capacity = capacity
+        if (self.gpu_writeback or compact_demand or tables_path) and not ranked_staging:
+            raise ValueError("GPU HostStore writeback and packed transfers require shared admission")
+        if tables_path:
+            from .packed_host_gpu import PackedHostRows, RAW_BYTES, directory_bytes
+            import numpy as np
+
+            if pool.dtype != PackedHostRows.dtype or (pool.head_num, pool.head_dim) != PackedHostRows.row_shape:
+                raise ValueError("Packed Main KV requires four BF16 KV heads of dimension 128")
+            with np.load(tables_path, allow_pickle=False) as tables:
+                for i in range(pool.layer_num):
+                    layer = pool.start_layer + i
+                    key = f"layer{layer:02d}"
+                    if key in tables:
+                        packed_tables[layer] = tables[key]
+            if not packed_tables or pool.layer_num < 2 or not compact_demand:
+                raise ValueError("Packed Main KV needs local codebooks, shared bypass and compact demand")
+            directory = len(packed_tables) * directory_bytes(pool.size + pool.page_size)
+            freed_per_row = (pool.layer_num - 1) * RAW_BYTES
+            capacity -= (directory + freed_per_row - 1) // freed_per_row
+            self.gpu_writeback = True
         if self.early_candidates:
             if (execution not in {"serial", "async"} or not ranked_staging
                     or not os.getenv("KEYE_RESCORE_USE_LAYERS", "").strip()
@@ -668,7 +709,7 @@ class HostStore:
                     or not 0 < self.prefetch_width <= 2048):
                 raise ValueError("Shared admission needs exact Keye host decode and canonical prefetch")
             batch = int(os.getenv("KEYE_HORIZON_TURN_BATCH", "4"))
-            if not 0 < capacity <= batch * 2048:
+            if not 0 < capacity <= requested_capacity <= batch * 2048:
                 raise ValueError("Shared admission persistent capacity exceeds the configured batch Top-k")
             owners = [None, None]
             if os.getenv("KEYE_HORIZON_SHARED_ASYNC") == "1":
@@ -700,6 +741,8 @@ class HostStore:
                 self.prefetch_width,
                 shared_staging=banks[index % 2] if banks is not None else None,
                 gross_rows=gross_rows,
+                packed_table=packed_tables.get(pool.start_layer + index),
+                compact_demand=compact_demand,
                 ranked_staging=((scratch, owners, index % 2, ranked_staging == "rank",
                                  ranked_prefetch_stream) if scratch is not None else None),
             )
@@ -726,23 +769,25 @@ class HostStore:
                                         for layer in self.layers if layer.gpu)
         metadata_bytes = sum(layer.gpu.metadata_bytes for layer in self.layers if layer.gpu)
         if shared:
-            row_bytes = self.layers[0].k[0].numel() * self.layers[0].k.element_size() * 2
+            row_bytes = self.layers[0].row_bytes
             assert main_bytes + metadata_bytes <= original_rows * pool.layer_num * row_bytes
         emit(
             {
                 "kind": "allocation",
                 "storage_mode": mode,
                 "host_main_kv_bytes": sum(
-                    layer.k.nbytes + layer.v.nbytes for layer in self.layers
+                    layer.rows * layer.row_bytes for layer in self.layers
                 ),
                 "persistent_hbm_main_kv_bytes": sum(
-                    layer.capacity*layer.k[0].numel()*layer.k.element_size()*2 for layer in self.layers
+                    layer.capacity * layer.row_bytes for layer in self.layers
                 ),
                 "gpu_cache_metadata_bytes": metadata_bytes,
                 "gpu_reserved_main_kv_bytes": main_bytes,
                 **({"gpu_shared_prefetch_bytes": shared_bytes} if shared else {}),
                 **({"gpu_shared_scratch_bytes": shared_bytes} if scratch is not None else {}),
                 "cache_capacity_tokens_per_layer": capacity,
+                **({"packed_main_kv_layers": sorted(packed_tables),
+                    "raw_equivalent_capacity_tokens_per_layer": requested_capacity} if packed_tables else {}),
                 "logical_pool_tokens": pool.size,
                 "layer_count": pool.layer_num,
                 "gpu_name": torch.cuda.get_device_name(),
@@ -754,11 +799,11 @@ class HostStore:
         target = self.layers[layer-self.start_layer]
         slots = target.write(loc.long() if target.gpu is not None else loc.long().cpu(),k,v)
         if self.trace_physical:
-            emit(dict(kind="physical_write", layer_id=layer, _row_arrays={"slots": slots}))
+            emit(dict(kind="physical_write", layer_id=layer, _row_arrays={"slots": slots.cpu()}))
 
     def write_decode(self, layer, loc, k, v):
         target = self.layers[layer - self.start_layer]
-        if k.dtype != target.k.dtype or v.dtype != target.v.dtype:
+        if k.dtype != target.dtype or v.dtype != target.dtype:
             raise ValueError("Horizon host prototype requires native KV dtype")
         target.shared_cache.write_decode_rows(loc, k, v)
         if self.trace_physical:
@@ -802,10 +847,13 @@ class HostStore:
             [logical[i, :length] for i, length in enumerate(lengths)]
         ).long()
         selected = torch.unique(selected)
-        k = torch.index_select(host.k, 0, selected).to(self.device)
-        v = torch.index_select(host.v, 0, selected).to(self.device)
+        if host.packed is None:
+            k = torch.index_select(host.k, 0, selected).to(self.device)
+            v = torch.index_select(host.v, 0, selected).to(self.device)
+        else:
+            k, v = host.packed.fetch(selected.to(self.device))
         mapping = torch.full(
-            (host.k.shape[0],), -1, dtype=torch.int32, device=self.device
+            (host.rows,), -1, dtype=torch.int32, device=self.device
         )
         mapping[selected.to(self.device)] = torch.arange(
             selected.numel(), dtype=torch.int32, device=self.device

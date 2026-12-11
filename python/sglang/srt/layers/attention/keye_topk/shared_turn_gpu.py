@@ -1,5 +1,7 @@
 """Online hit-preserving admission into persistent and shared staging arenas."""
 
+from math import prod
+
 import torch
 import triton
 import triton.language as tl
@@ -180,16 +182,24 @@ class SharedLiveCache:
     """One layer's state with caller-owned scratch shared across serialized layers."""
 
     def __init__(self, host, capacity, batch, width, scratch, *, ranked, banks=None, bank=0,
-                 selector="topk", prefetch_stream=None, packed_rank=False, compact_host=False):
-        k, v = host
-        if (not 0 < capacity <= batch * 2048 or not 0 < width <= 2048
-                or k.shape != v.shape or k.dtype != v.dtype
-                or not k.is_contiguous() or not v.is_contiguous()):
+                 selector="topk", prefetch_stream=None, packed_rank=False, compact_host=False,
+                 packed_host=None):
+        if not 0 < capacity <= batch * 2048 or not 0 < width <= 2048:
             raise ValueError("Invalid host KV or shared-cache dimensions")
+        self.packed_host = packed_host
+        if packed_host is None:
+            k, v = host
+            if (k.shape != v.shape or k.dtype != v.dtype
+                    or not k.is_contiguous() or not v.is_contiguous()):
+                raise ValueError("Invalid raw host KV buffers")
+            self.host = PinnedPointer(k), PinnedPointer(v)
+            rows, row_shape, dtype = len(k), k.shape[1:], k.dtype
+        else:
+            self.host = packed_host
+            rows, row_shape, dtype = packed_host.rows, packed_host.row_shape, packed_host.dtype
         device = scratch[0].device
-        self.host = PinnedPointer(k), PinnedPointer(v)
-        self.rows = len(k)
-        self.head_width = k[0].numel()
+        self.rows = rows
+        self.head_width = prod(row_shape)
         self.capacity = capacity
         self.batch = batch
         self.prefetch_rows = batch * width
@@ -214,12 +224,12 @@ class SharedLiveCache:
         self.prefetch_offset = bank * self.prefetch_rows
         self.bypass_offset = len(self.banks) * self.prefetch_rows
         required = self.bypass_offset + self.demand_rows - capacity
-        if any(t.ndim != k.ndim or t.shape[0] < required or t.shape[1:] != k.shape[1:] or t.device != device
-               or t.dtype != k.dtype or not t.is_contiguous() for t in scratch):
+        if any(t.ndim != len(row_shape) + 1 or t.shape[0] < required or t.shape[1:] != row_shape or t.device != device
+               or t.dtype != dtype or not t.is_contiguous() for t in scratch):
             raise ValueError("Scratch must fit prefetch plus one batch of bypass rows")
         self.prefetch_bank = tuple(t.narrow(0, self.prefetch_offset, self.prefetch_rows)
                                    for t in scratch)
-        self.resident = tuple(torch.empty((capacity, *k.shape[1:]), device=device, dtype=k.dtype)
+        self.resident = tuple(torch.empty((capacity, *row_shape), device=device, dtype=dtype)
                               for _ in range(2))
 
         def ints(n):
@@ -247,7 +257,7 @@ class SharedLiveCache:
         self.direct, self.bypass, self.promote = (
             tuple(ints(self.demand_rows) for _ in range(2)) for _ in range(3)
         )
-        self.metadata_bytes = selection_bytes + sum(t.nbytes for t in (
+        self.metadata_bytes = selection_bytes + (0 if packed_host is None else packed_host.metadata_bytes) + sum(t.nbytes for t in (
             self.map, self.slots, self.last, self.free, self.missing, self.origins, self.rank,
             self.selected, self.keep, self.free_count,
             self.counters, *self.prefetch, *self.direct, *self.bypass, *self.promote,
@@ -285,6 +295,9 @@ class SharedLiveCache:
             return
         slots = slots.reshape(-1).contiguous()
         self.invalidate(slots)
+        if self.packed_host is not None:
+            self.packed_host.write(slots, k, v)
+            return
         k = k.reshape(slots.numel(), self.head_width)
         v = v.reshape(slots.numel(), self.head_width)
         write_host_rows[(slots.numel(),)](
@@ -322,9 +335,16 @@ class SharedLiveCache:
             self.phase_events["prefetch_end"].record()
 
     def _copy(self, source, dest, plan, size):
+        if self.packed_host is not None and source is self.host:
+            self.packed_host.copy(dest, plan, size, ctas=84 if dest is self.prefetch_bank else 336)
+            return
         copy_rows[(triton.cdiv(size, 8),)](*source, *dest, *plan, size, self.head_width, 8)
 
     def _copy_compacted_host(self, size):
+        if self.packed_host is not None:
+            self.packed_host.copy(self.resident, (self.direct[0], self.bypass[0]), size,
+                                  ctas=336, scratch=self.scratch, counts=self.counters)
+            return
         grid = (min(triton.cdiv(size, 8), 336),)
         copy_compact_raw[grid](*self.host, *self.resident, *self.scratch,
                                self.direct[0], self.bypass[0], self.counters, self.head_width, 8)

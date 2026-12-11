@@ -109,6 +109,10 @@ def launch(root, mode, cfg, schedule):
         opts["KEYE_RESCORE_CANDIDATE_K"] = str(cfg.candidate_width)
     if cfg.gpu_writeback:
         opts["KEYE_HORIZON_GPU_WRITEBACK"] = "1"
+    if cfg.compact_demand:
+        opts["KEYE_HORIZON_COMPACT_DEMAND"] = "1"
+    if cfg.packed_kv_tables is not None:
+        opts["KEYE_HORIZON_PACKED_KV_TABLES"] = str(cfg.packed_kv_tables.resolve())
     if cfg.shared_staging:
         opts["KEYE_HORIZON_TURN_COMPACT"] = "1"
     if cfg.dynamic:
@@ -359,6 +363,10 @@ def main():
                    help="Produce the candidate list one layer early and consume it in target rerank")
     p.add_argument("--gpu-writeback", action="store_true",
                    help="Write decode Main KV to pinned host rows from the device")
+    p.add_argument("--compact-demand", action="store_true",
+                   help="Use the device-counted demand copy plan for shared admission")
+    p.add_argument("--packed-kv-tables", type=Path,
+                   help="Use lossless mutable host records on layers with a frozen codebook")
     p.add_argument("--candidate-width", type=int, choices=(3072, 8192), default=3072)
     p.add_argument("--startup-timeout", type=float, default=720,
                    help="Maximum seconds to wait for the model worker")
@@ -377,6 +385,10 @@ def main():
         p.error("--lookahead-execution requires --async-prefetch")
     if cfg.gpu_writeback and not cfg.ranked_admission:
         p.error("--gpu-writeback requires --ranked-admission")
+    if cfg.compact_demand and not cfg.ranked_admission:
+        p.error("--compact-demand requires --ranked-admission")
+    if cfg.packed_kv_tables is not None and (not cfg.compact_demand or not cfg.packed_kv_tables.is_file()):
+        p.error("--packed-kv-tables requires an existing codebook and --compact-demand")
     if cfg.ranked_admission and (
         not cfg.device_cache or cfg.defer_eviction or cfg.shared_staging or not 0 < cfg.capacity <= 2048
     ):
@@ -425,6 +437,10 @@ def main():
         frozen["candidate_width"] = cfg.candidate_width
     if cfg.gpu_writeback:
         frozen["gpu_writeback"] = True
+    if cfg.compact_demand:
+        frozen["compact_demand"] = True
+    if cfg.packed_kv_tables is not None:
+        frozen["packed_kv_tables_sha256"] = digest(cfg.packed_kv_tables)
     if cfg.gpu_uuid != GPUS[0]:
         frozen["gpu_uuid"] = cfg.gpu_uuid
     frozen_path = cfg.out/"frozen.json"
@@ -441,6 +457,10 @@ def main():
             p.error("Existing experiment uses a different admission selector")
         if previous.get("async_prefetch", False) != cfg.async_prefetch:
             p.error("Existing experiment uses a different prefetch stream mode")
+        if previous.get("compact_demand", False) != cfg.compact_demand:
+            p.error("Existing experiment uses a different demand transfer mode")
+        if previous.get("packed_kv_tables_sha256") != frozen.get("packed_kv_tables_sha256"):
+            p.error("Existing experiment uses different packed KV codebooks")
         if previous.get("packed_rank", False) != cfg.packed_rank:
             p.error("Existing experiment uses a different rank encoding")
         if cfg.mode != "audit" and previous.get("gpu_writeback", False) != cfg.gpu_writeback:

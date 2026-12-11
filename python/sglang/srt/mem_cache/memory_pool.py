@@ -2337,7 +2337,10 @@ class KeyeTokenToKVPool(MHATokenToKVPool):
     def get_kv_size_bytes(self):
         """Return (K, V, Indexer) 3-tuple so _finalize_allocation_log logs each
         component separately (matches the abstract base's 3-tuple branch)."""
-        k_size_bytes, v_size_bytes = super().get_kv_size_bytes()
+        if hasattr(self, "horizon_store"):
+            k_size_bytes = v_size_bytes = sum(layer.rows * layer.row_bytes // 2 for layer in self.horizon_store.layers)
+        else:
+            k_size_bytes, v_size_bytes = super().get_kv_size_bytes()
         indexer_bytes = 0
         if self.index_k_with_scale_buffer is not None:
             indexer_bytes = sum(
