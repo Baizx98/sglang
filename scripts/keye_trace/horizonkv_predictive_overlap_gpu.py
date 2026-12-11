@@ -40,13 +40,13 @@ SORT_PREDICT_MODES = ("async-packed-predict-sort", "async-packed-fixed-sort",
                       "async-packed-fixed-sort-after-qk", "async-packed-fixed-sort-after-attention",
                       "async-packed-fixed-sort-during-gather", "async-packed-fixed-sort-split",
                       "async-packed-fixed-sort-main-priority")
-FIXED_MODES = ("async-packed-fixed", "ready-packed-fixed", *SORT_PREDICT_MODES[1:])
+FIXED_MODES = ("async-packed-fixed", "ready-packed-fixed", "serial-packed-fixed", *SORT_PREDICT_MODES[1:])
 FAST_PREDICT_MODES = {"async-packed-predict64": 64, "async-packed-predict128": 128,
                       "async-packed-predict256": 256, "async-packed-predict512": 512}
 PRIORITY_MODES = ("async-packed-compact-main-priority", "ready-packed-compact-main-priority",
                   "async-packed-fixed-main-priority", "ready-packed-fixed-main-priority",
                   "async-packed-fixed-sort-main-priority")
-SERIAL_MODES = ("serial", "serial-packed-compact")
+SERIAL_MODES = ("serial", "serial-packed-compact", "serial-packed-fixed")
 LATE_PREDICTION_MODES = {
     "async-packed-after-qk": "qk_norm_rope",
     "async-packed-after-attention": "attention",
