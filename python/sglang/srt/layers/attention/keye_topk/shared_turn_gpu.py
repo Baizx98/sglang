@@ -208,6 +208,7 @@ class SharedLiveCache:
         self.ranked = ranked
         self.packed_rank = packed_rank
         self.compact_host = compact_host
+        self.demand_cta_limit = 336
         if packed_rank and int(PACKED_BASE) + self.demand_rows * 64 >= self.marker:
             raise ValueError("Packed admissions overflow the temporary directory range")
         self.prefetch_stream = prefetch_stream
@@ -343,9 +344,9 @@ class SharedLiveCache:
     def _copy_compacted_host(self, size):
         if self.packed_host is not None:
             self.packed_host.copy(self.resident, (self.direct[0], self.bypass[0]), size,
-                                  ctas=336, scratch=self.scratch, counts=self.counters)
+                                  ctas=self.demand_cta_limit, scratch=self.scratch, counts=self.counters)
             return
-        grid = (min(triton.cdiv(size, 8), 336),)
+        grid = (min(triton.cdiv(size, 8), self.demand_cta_limit),)
         copy_compact_raw[grid](*self.host, *self.resident, *self.scratch,
                                self.direct[0], self.bypass[0], self.counters, self.head_width, 8)
 

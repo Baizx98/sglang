@@ -40,7 +40,10 @@ SORT_PREDICT_MODES = ("async-packed-predict-sort", "async-packed-fixed-sort",
                       "async-packed-fixed-sort-after-qk", "async-packed-fixed-sort-after-attention",
                       "async-packed-fixed-sort-during-gather", "async-packed-fixed-sort-split",
                       "async-packed-fixed-sort-main-priority")
-FIXED_MODES = ("async-packed-fixed", "ready-packed-fixed", "serial-packed-fixed", *SORT_PREDICT_MODES[1:])
+SOURCE_GATHER_MODES = {f"{execution}-packed-fixed-source{ctas}": ctas
+                       for execution in ("async", "ready") for ctas in (42, 84, 168)}
+FIXED_MODES = ("async-packed-fixed", "ready-packed-fixed", "serial-packed-fixed",
+               *SORT_PREDICT_MODES[1:], *SOURCE_GATHER_MODES)
 FAST_PREDICT_MODES = {"async-packed-predict64": 64, "async-packed-predict128": 128,
                       "async-packed-predict256": 256, "async-packed-predict512": 512}
 PRIORITY_MODES = ("async-packed-compact-main-priority", "ready-packed-compact-main-priority",
@@ -362,6 +365,8 @@ class Pair:
                 self.cache.invalidate(current)
 
     def run(self):
+        if self.host_source is not None:
+            self.host_source.cache.demand_cta_limit = SOURCE_GATHER_MODES.get(self.mode, 336)
         trigger = LATE_PREDICTION_MODES.get(self.mode, "input_norm")
         split = self.mode == "async-packed-fixed-sort-split"
         h, residual = self.source.forward(on_input=self.score_while_gathering if split else self.issue,
@@ -569,6 +574,8 @@ def main():
         parser.error("PCIe samples require an interleaved benchmark and a nonnegative round count")
     if args.source_host and any(mode in SWAP_MODES for mode in args.modes):
         parser.error("The host source uses a shared bypass, which is separate from the slot-swap experiment")
+    if not args.source_host and any(mode in SOURCE_GATHER_MODES for mode in args.modes):
+        parser.error("Source demand CTA limits require --source-host")
     if not args.functional:
         require_exclusive_device()
     config = initialize()
