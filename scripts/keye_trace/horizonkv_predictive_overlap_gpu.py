@@ -37,6 +37,8 @@ MODES = ("serial", "async", "async-late-join", "async-pooled-512", "async-pooled
 PACKED_CTA_MODES = {f"async-packed-compact-cta{ctas}": ctas for ctas in (84, 168, 672, 1344)}
 SCATTER_MODES = ("async-packed-scatter", "ready-packed-scatter")
 FIXED_MODES = ("async-packed-fixed", "ready-packed-fixed")
+FAST_PREDICT_MODES = {"async-packed-predict64": 64, "async-packed-predict128": 128,
+                      "async-packed-predict256": 256, "async-packed-predict512": 512}
 SERIAL_MODES = ("serial", "serial-packed-compact")
 LATE_PREDICTION_MODES = {
     "async-packed-after-qk": "qk_norm_rope",
@@ -44,10 +46,10 @@ LATE_PREDICTION_MODES = {
 }
 PACKED_MODES = ("async-packed", "ready-packed", "async-packed-pooled-512",
                 "async-packed-compact", "ready-packed-compact", "serial-packed-compact",
-                *PACKED_CTA_MODES, *SCATTER_MODES, *FIXED_MODES, *LATE_PREDICTION_MODES)
+                *PACKED_CTA_MODES, *SCATTER_MODES, *FIXED_MODES, *LATE_PREDICTION_MODES, *FAST_PREDICT_MODES)
 COMPACT_MODES = ("async-raw-compact", "async-packed-compact", "async-raw-compact-rebate",
                  "ready-raw-compact", "ready-packed-compact", "serial-packed-compact",
-                 *PACKED_CTA_MODES, *SCATTER_MODES, *FIXED_MODES, *LATE_PREDICTION_MODES)
+                 *PACKED_CTA_MODES, *SCATTER_MODES, *FIXED_MODES, *LATE_PREDICTION_MODES, *FAST_PREDICT_MODES)
 PREFIX_MODES = ("async-pooled-512-prefix", "async-packed-pooled-512")
 SWAP_MODES = ("async-swap", "ready-swap")
 POOLED_BUDGET = {"async-pooled-512": 512, "async-pooled-1024": 1024,
@@ -239,12 +241,25 @@ class Pair:
     def predict(self, previous_hidden):
         data = self.target.data
         indexer = self.target.layer.self_attn.sa_indexer
-        q, _, gates = indexer._get_q_k_w_bf16(previous_hidden, data.positions, False)
+        fast = self.mode in FAST_PREDICT_MODES
+        with self.source.span("predict_query"):
+            if fast:
+                q, gates = indexer.project_lookahead_bf16(previous_hidden, data.positions)
+            else:
+                q, _, gates = indexer._get_q_k_w_bf16(previous_hidden, data.positions, False)
         length = data.lengths - 1
-        scores = keye_indexer_score_paged(
-            q, data.index, data.page_table, gates, length, indexer.softmax_scale
-        )
-        history = indexer._topk_with_lengths(scores, length, self.width - 1)
+        with self.source.span("predict_scores"):
+            scores = keye_indexer_score_paged(
+                q, data.index, data.page_table, gates, length, indexer.softmax_scale,
+                block_n=FAST_PREDICT_MODES.get(self.mode, 128),
+            )
+        with self.source.span("predict_topk"):
+            if fast and scores.shape[1] >= self.width - 1:
+                # The paged scorer has already masked the unallocated suffix.
+                values, indices = torch.topk(scores, self.width - 1, dim=-1)
+                history = indices.to(torch.int32).masked_fill(~values.isfinite(), -1)
+            else:
+                history = indexer._topk_with_lengths(scores, length, self.width - 1)
         return torch.cat((length[:, None], history), dim=1)
 
     def issue(self, h):

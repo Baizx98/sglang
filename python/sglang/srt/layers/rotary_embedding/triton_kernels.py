@@ -126,11 +126,11 @@ def triton_mrope_fused(
     n_qh = n_q_dim // head_size
     n_kh = n_k_dim // head_size
     pad_n_qh = triton.next_power_of_2(n_qh)
-    pad_n_kh = triton.next_power_of_2(n_kh)
+    pad_n_kh = triton.next_power_of_2(max(n_kh, 1))
     pad_hd = triton.next_power_of_2(head_size)
     _triton_mrope_forward_fused[(num_tokens,)](
         q,
-        k,
+        k if n_kh else q,
         cos_sin_cache,
         positions,
         q.stride(0),

@@ -588,6 +588,18 @@ class KeyeIndexer(MultiPlatformOp):
 
         return query, key, w_raw
 
+    def project_lookahead_bf16(self, x, positions):
+        """Project the query and gates used to score the existing historical keys."""
+        q_and_w, _ = self.q_proj(x)
+        query = q_and_w[..., :self.total_q_dim].reshape(-1, self.head_dim)
+        weights = q_and_w[..., self.total_q_dim:]
+        query = self.q_norm(query).to(torch.bfloat16).reshape(x.shape[0], self.total_q_dim)
+        if positions.dim() == 1:
+            positions = positions.unsqueeze(0).expand(3, -1)
+        query, _ = self.rotary_emb(positions, query, query.new_empty((x.shape[0], 0)))
+        query = _rotate_activation(query.reshape(-1, self.head_dim))
+        return query.reshape(x.shape[0], self.num_heads, self.head_dim), weights
+
     def _should_chunk_mqa_logits(
         self, num_q: int, num_k: int, device: torch.device
     ) -> Tuple[bool, int]:

@@ -91,6 +91,8 @@ def keye_indexer_score_paged(
     weights: torch.Tensor,
     seqlens: torch.Tensor,
     softmax_scale: float,
+    *,
+    block_n: int = 128,
 ) -> torch.Tensor:
     """Return exact Keye index scores in logical page-table order."""
     if query.ndim != 3 or key_cache.ndim != 2 or page_table.ndim != 2:
@@ -109,7 +111,6 @@ def keye_indexer_score_paged(
     scores = torch.empty((batch, max_len), device=query.device, dtype=torch.float32)
     block_h = triton.next_power_of_2(num_heads)
     block_d = triton.next_power_of_2(head_dim)
-    block_n = 128
     _keye_indexer_score_paged[(batch, triton.cdiv(max_len, block_n))](
         query,
         key_cache,
