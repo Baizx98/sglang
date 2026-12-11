@@ -36,20 +36,26 @@ MODES = ("serial", "async", "async-late-join", "async-pooled-512", "async-pooled
          "ready-late-join")
 PACKED_CTA_MODES = {f"async-packed-compact-cta{ctas}": ctas for ctas in (84, 168, 672, 1344)}
 SCATTER_MODES = ("async-packed-scatter", "ready-packed-scatter")
-FIXED_MODES = ("async-packed-fixed", "ready-packed-fixed")
+SORT_PREDICT_MODES = ("async-packed-predict-sort", "async-packed-fixed-sort",
+                      "async-packed-fixed-sort-after-qk", "async-packed-fixed-sort-after-attention")
+FIXED_MODES = ("async-packed-fixed", "ready-packed-fixed", *SORT_PREDICT_MODES[1:])
 FAST_PREDICT_MODES = {"async-packed-predict64": 64, "async-packed-predict128": 128,
                       "async-packed-predict256": 256, "async-packed-predict512": 512}
 SERIAL_MODES = ("serial", "serial-packed-compact")
 LATE_PREDICTION_MODES = {
     "async-packed-after-qk": "qk_norm_rope",
     "async-packed-after-attention": "attention",
+    "async-packed-fixed-sort-after-qk": "qk_norm_rope",
+    "async-packed-fixed-sort-after-attention": "attention",
 }
 PACKED_MODES = ("async-packed", "ready-packed", "async-packed-pooled-512",
                 "async-packed-compact", "ready-packed-compact", "serial-packed-compact",
-                *PACKED_CTA_MODES, *SCATTER_MODES, *FIXED_MODES, *LATE_PREDICTION_MODES, *FAST_PREDICT_MODES)
+                *PACKED_CTA_MODES, *SCATTER_MODES, *FIXED_MODES, *LATE_PREDICTION_MODES,
+                *FAST_PREDICT_MODES, SORT_PREDICT_MODES[0])
 COMPACT_MODES = ("async-raw-compact", "async-packed-compact", "async-raw-compact-rebate",
                  "ready-raw-compact", "ready-packed-compact", "serial-packed-compact",
-                 *PACKED_CTA_MODES, *SCATTER_MODES, *FIXED_MODES, *LATE_PREDICTION_MODES, *FAST_PREDICT_MODES)
+                 *PACKED_CTA_MODES, *SCATTER_MODES, *FIXED_MODES, *LATE_PREDICTION_MODES,
+                 *FAST_PREDICT_MODES, SORT_PREDICT_MODES[0])
 PREFIX_MODES = ("async-pooled-512-prefix", "async-packed-pooled-512")
 SWAP_MODES = ("async-swap", "ready-swap")
 POOLED_BUDGET = {"async-pooled-512": 512, "async-pooled-1024": 1024,
@@ -247,7 +253,8 @@ class Pair:
     def predict(self, previous_hidden):
         data = self.target.data
         indexer = self.target.layer.self_attn.sa_indexer
-        fast = self.mode in FAST_PREDICT_MODES
+        radix_sort = self.mode in SORT_PREDICT_MODES
+        fast = self.mode in FAST_PREDICT_MODES or radix_sort
         with self.source.span("predict_query"):
             if fast:
                 q, gates = indexer.project_lookahead_bf16(previous_hidden, data.positions)
@@ -262,7 +269,11 @@ class Pair:
         with self.source.span("predict_topk"):
             if fast and scores.shape[1] >= self.width - 1:
                 # The paged scorer has already masked the unallocated suffix.
-                values, indices = torch.topk(scores, self.width - 1, dim=-1)
+                if radix_sort:
+                    values, indices = torch.sort(scores, dim=-1, descending=True, stable=True)
+                    values, indices = values[:, :self.width - 1], indices[:, :self.width - 1]
+                else:
+                    values, indices = torch.topk(scores, self.width - 1, dim=-1)
                 history = indices.to(torch.int32).masked_fill(~values.isfinite(), -1)
             else:
                 history = indexer._topk_with_lengths(scores, length, self.width - 1)
