@@ -126,7 +126,7 @@ def launch(root, mode, cfg, schedule):
     cmd=[sys.executable,"-m","sglang.launch_server","--model-path",
          "/Tan/model/Keye-VL-2.0-30B-A3B","--trust-remote-code","--host","127.0.0.1",
          "--port",str(cfg.port),"--tp-size","1","--pp-size","1","--attention-backend","keye_sa",
-         "--context-length","22528","--max-total-tokens","65536","--max-running-requests","4",
+         "--context-length","22528","--max-total-tokens",str(cfg.logical_pool_limit),"--max-running-requests","4",
          "--chunked-prefill-size","4096","--mem-fraction-static",str(cfg.mem_fraction_static),
          "--disable-cuda-graph",
          "--disable-custom-all-reduce","--disable-overlap-schedule",
@@ -374,6 +374,8 @@ def main():
                    help="BF16 model weight budget in host memory, in GiB")
     p.add_argument("--mem-fraction-static", type=float, default=0.90,
                    help="SGLang memory fraction for profiling the maximum logical KV pool")
+    p.add_argument("--logical-pool-limit", type=int, default=65536,
+                   help="Cap the physical token pool for fixed-capacity comparisons")
     p.add_argument("--mode",choices=(*MODES,"rank","both","audit"),default="both")
     cfg=p.parse_args()
     modes = ("lru", "rank") if cfg.ranked_admission else MODES
@@ -412,6 +414,8 @@ def main():
         p.error("--cpu-offload-gb must be nonnegative")
     if not 0 < cfg.mem_fraction_static < 1:
         p.error("--mem-fraction-static must be between 0 and 1")
+    if cfg.logical_pool_limit < 64 or cfg.logical_pool_limit % 64:
+        p.error("--logical-pool-limit must be a positive multiple of 64")
     schedule=waves(source,cfg.steps,cfg.tail_steps,cfg.cohort)
     if cfg.dynamic:
         indexed=defaultdict(list)
@@ -441,6 +445,8 @@ def main():
         frozen["compact_demand"] = True
     if cfg.packed_kv_tables is not None:
         frozen["packed_kv_tables_sha256"] = digest(cfg.packed_kv_tables)
+    if cfg.logical_pool_limit != 65536:
+        frozen["logical_pool_limit"] = cfg.logical_pool_limit
     if cfg.gpu_uuid != GPUS[0]:
         frozen["gpu_uuid"] = cfg.gpu_uuid
     frozen_path = cfg.out/"frozen.json"
@@ -461,6 +467,8 @@ def main():
             p.error("Existing experiment uses a different demand transfer mode")
         if previous.get("packed_kv_tables_sha256") != frozen.get("packed_kv_tables_sha256"):
             p.error("Existing experiment uses different packed KV codebooks")
+        if previous.get("logical_pool_limit", 65536) != cfg.logical_pool_limit:
+            p.error("Existing experiment uses a different logical pool limit")
         if previous.get("packed_rank", False) != cfg.packed_rank:
             p.error("Existing experiment uses a different rank encoding")
         if cfg.mode != "audit" and previous.get("gpu_writeback", False) != cfg.gpu_writeback:
