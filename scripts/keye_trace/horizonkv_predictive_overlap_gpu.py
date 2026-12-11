@@ -37,7 +37,8 @@ MODES = ("serial", "async", "async-late-join", "async-pooled-512", "async-pooled
 PACKED_CTA_MODES = {f"async-packed-compact-cta{ctas}": ctas for ctas in (84, 168, 672, 1344)}
 SCATTER_MODES = ("async-packed-scatter", "ready-packed-scatter")
 SORT_PREDICT_MODES = ("async-packed-predict-sort", "async-packed-fixed-sort",
-                      "async-packed-fixed-sort-after-qk", "async-packed-fixed-sort-after-attention")
+                      "async-packed-fixed-sort-after-qk", "async-packed-fixed-sort-after-attention",
+                      "async-packed-fixed-sort-during-gather", "async-packed-fixed-sort-split")
 FIXED_MODES = ("async-packed-fixed", "ready-packed-fixed", *SORT_PREDICT_MODES[1:])
 FAST_PREDICT_MODES = {"async-packed-predict64": 64, "async-packed-predict128": 128,
                       "async-packed-predict256": 256, "async-packed-predict512": 512}
@@ -47,6 +48,8 @@ LATE_PREDICTION_MODES = {
     "async-packed-after-attention": "attention",
     "async-packed-fixed-sort-after-qk": "qk_norm_rope",
     "async-packed-fixed-sort-after-attention": "attention",
+    "async-packed-fixed-sort-during-gather": "before_gather",
+    "async-packed-fixed-sort-split": "before_gather",
 }
 PACKED_MODES = ("async-packed", "ready-packed", "async-packed-pooled-512",
                 "async-packed-compact", "ready-packed-compact", "serial-packed-compact",
@@ -250,7 +253,7 @@ class Pair:
         if self.host_source is not None:
             self.host_source.seed.reset()
 
-    def predict(self, previous_hidden):
+    def score_prediction(self, previous_hidden):
         data = self.target.data
         indexer = self.target.layer.self_attn.sa_indexer
         radix_sort = self.mode in SORT_PREDICT_MODES
@@ -266,6 +269,12 @@ class Pair:
                 q, data.index, data.page_table, gates, length, indexer.softmax_scale,
                 block_n=FAST_PREDICT_MODES.get(self.mode, 128),
             )
+        return scores, length
+
+    def rank_prediction(self, scores, length):
+        indexer = self.target.layer.self_attn.sa_indexer
+        radix_sort = self.mode in SORT_PREDICT_MODES
+        fast = self.mode in FAST_PREDICT_MODES or radix_sort
         with self.source.span("predict_topk"):
             if fast and scores.shape[1] >= self.width - 1:
                 # The paged scorer has already masked the unallocated suffix.
@@ -279,7 +288,18 @@ class Pair:
                 history = indexer._topk_with_lengths(scores, length, self.width - 1)
         return torch.cat((length[:, None], history), dim=1)
 
-    def issue(self, h):
+    def predict(self, previous_hidden):
+        return self.rank_prediction(*self.score_prediction(previous_hidden))
+
+    def score_while_gathering(self, h):
+        self.prediction_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self.prediction_stream):
+            if self.source.record_stages:
+                self.score_start = torch.cuda.Event(enable_timing=True, external=True)
+                self.score_start.record()
+            self.split_scores = self.score_prediction(h)
+
+    def issue(self, h=None):
         profile = self.source.record_stages
         main = torch.cuda.current_stream()
         if self.prediction_stream is not None:
@@ -292,8 +312,15 @@ class Pair:
             self.cache.phase_events = None
         context = torch.cuda.stream(self.prediction_stream) if self.prediction_stream else nullcontext()
         with context:
-            with self.source.span("predict_target"):
-                self.indices = self.predict(h) if self.frozen is None else self.frozen
+            if h is None:
+                self.indices = self.rank_prediction(*self.split_scores)
+                if profile:
+                    end = torch.cuda.Event(enable_timing=True, external=True)
+                    end.record()
+                    self.source.stage_events.append(("predict_target", self.score_start, end))
+            else:
+                with self.source.span("predict_target"):
+                    self.indices = self.predict(h) if self.frozen is None else self.frozen
             with self.source.span("prepare_prefetch"):
                 data = self.target.data
                 history = self.indices[:, 1:] if self.pooled else self.indices[:, 1:WIDTH + 1]
@@ -332,7 +359,10 @@ class Pair:
 
     def run(self):
         trigger = LATE_PREDICTION_MODES.get(self.mode, "input_norm")
-        h, residual = self.source.forward(on_input=self.issue, on_input_at=trigger, shared=self.host_source)
+        split = self.mode == "async-packed-fixed-sort-split"
+        h, residual = self.source.forward(on_input=self.score_while_gathering if split else self.issue,
+                                          on_input_at=trigger, on_gathered=self.issue if split else None,
+                                          shared=self.host_source)
         store_current = self.store_packed_current if self.mutable is not None else None
         result = self.target.forward(h, residual, get_candidates=self.candidates, shared=self,
                                      store_current=store_current)

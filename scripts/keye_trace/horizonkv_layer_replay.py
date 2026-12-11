@@ -255,7 +255,7 @@ class ReplayLayer:
         self.stage_events.append((name, start, end))
 
     def forward(self, hidden=None, residual=None, *, on_input=None, on_input_at="input_norm",
-                get_candidates=None, shared=None, store_current=None):
+                on_gathered=None, get_candidates=None, shared=None, store_current=None):
         from horizonkv_host_kernels import gather, write_current, update_prefetched_current
         from sglang.srt.layers.attention.keye_topk.ampere_indexer import (
             keye_indexer_score_candidates,
@@ -326,6 +326,8 @@ class ReplayLayer:
                 update_prefetched_current(self.prefmap, self.prefk, self.prefv,
                                            k, v, data.lengths, data.maxlen, self.topk)
         scratch = None
+        if on_input is not None and on_input_at == "before_gather":
+            on_input(h)
         with self.span("kv_resolve_gather"):
             if shared is not None:
                 physical = transform_index_page_table_decode(
@@ -355,6 +357,8 @@ class ReplayLayer:
                     slots = slots.masked_fill(indices < 0, -1)
                 cachek = self.stagek.view(-1, self.kv_heads, 128)
                 cachev = self.stagev.view(-1, self.kv_heads, 128)
+        if on_gathered is not None:
+            on_gathered()
         with self.span("attention"):
             output = keye_dsa_paged_attention(q.view(self.batch, self.q_heads, 128), cachek,
                                               cachev, slots, num_q_heads=self.q_heads, head_dim=128,
