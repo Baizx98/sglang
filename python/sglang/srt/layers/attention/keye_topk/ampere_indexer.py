@@ -8,6 +8,28 @@ import triton.language as tl
 
 
 @triton.jit
+def _load_index_keys(Key, Groups, Mantissas, Exponents, Escaped, slot, offs_d, valid,
+                     stride_ks, stride_kd, EXPONENT_BASE: tl.constexpr):
+    if EXPONENT_BASE < 0:
+        return tl.load(Key + slot[:, None] * stride_ks + offs_d[None, :] * stride_kd,
+                       mask=valid, other=0.0)
+    else:
+        group = tl.load(Groups + slot // 4)
+        packed = group >= 0
+        packed_row = (tl.maximum(group, 0) * 4 + slot % 4).to(tl.int64)
+        escaped_row = (tl.maximum(-1 - group, 0) * 4 + slot % 4).to(tl.int64)
+        low = tl.load(Mantissas + packed_row[:, None] * 64 + offs_d[None, :],
+                      valid & packed[:, None], 0).to(tl.uint16)
+        exponent_byte = tl.load(Exponents + packed_row[:, None] * 32 + offs_d[None, :] // 2,
+                              valid & packed[:, None], 0).to(tl.uint16)
+        exponent = ((exponent_byte >> ((offs_d[None, :] % 2) * 4)) & 15) + EXPONENT_BASE
+        words = (low & 127) | ((low & 128) << 8) | (exponent << 7)
+        escaped = tl.load(Escaped + escaped_row[:, None] * 64 + offs_d[None, :],
+                          valid & ~packed[:, None], 0).to(tl.uint16, bitcast=True)
+        return tl.where(packed[:, None], words, escaped).to(tl.uint16).to(tl.bfloat16, bitcast=True)
+
+
+@triton.jit
 def _keye_indexer_score_paged(
     query_ptr,
     key_cache_ptr,
@@ -15,6 +37,10 @@ def _keye_indexer_score_paged(
     weights_ptr,
     seqlens_ptr,
     scores_ptr,
+    packed_groups,
+    packed_mantissas,
+    packed_exponents,
+    escaped_keys,
     stride_qb,
     stride_qh,
     stride_qd,
@@ -33,6 +59,7 @@ def _keye_indexer_score_paged(
     BLOCK_H: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    EXPONENT_BASE: tl.constexpr,
 ):
     """Fuse paged K gather, QK, ReLU, gate, and head reduction."""
     batch = tl.program_id(0)
@@ -60,10 +87,10 @@ def _keye_indexer_score_paged(
         mask=(offs_h[:, None] < num_heads) & (offs_d[None, :] < head_dim),
         other=0.0,
     )
-    keys = tl.load(
-        key_cache_ptr + slot[:, None] * stride_ks + offs_d[None, :] * stride_kd,
-        mask=valid_n[:, None] & (offs_d[None, :] < head_dim),
-        other=0.0,
+    keys = _load_index_keys(
+        key_cache_ptr, packed_groups, packed_mantissas, packed_exponents, escaped_keys,
+        slot, offs_d, valid_n[:, None] & (offs_d[None, :] < head_dim),
+        stride_ks, stride_kd, EXPONENT_BASE,
     )
     per_head = tl.dot(query, tl.trans(keys), allow_tf32=False)
     # torch.matmul with BF16 inputs materializes a BF16 result before the
@@ -93,6 +120,7 @@ def keye_indexer_score_paged(
     softmax_scale: float,
     *,
     block_n: int = 128,
+    packed_history=None,
 ) -> torch.Tensor:
     """Return exact Keye index scores in logical page-table order."""
     if query.ndim != 3 or key_cache.ndim != 2 or page_table.ndim != 2:
@@ -106,11 +134,14 @@ def keye_indexer_score_paged(
         raise TypeError("the Ampere indexer score kernel requires BF16 query and key")
     if num_heads > 16 or head_dim > 128:
         raise ValueError("the Ampere indexer score kernel supports H <= 16 and D <= 128")
+    if packed_history is not None and head_dim != 64:
+        raise ValueError("packed index history requires D = 64")
 
     max_len = page_table.shape[1]
     scores = torch.empty((batch, max_len), device=query.device, dtype=torch.float32)
     block_h = triton.next_power_of_2(num_heads)
     block_d = triton.next_power_of_2(head_dim)
+    packed = (key_cache,) * 4 if packed_history is None else packed_history.buffers
     _keye_indexer_score_paged[(batch, triton.cdiv(max_len, block_n))](
         query,
         key_cache,
@@ -118,6 +149,7 @@ def keye_indexer_score_paged(
         weights,
         seqlens,
         scores,
+        *packed,
         *query.stride(),
         *key_cache.stride(),
         *page_table.stride(),
@@ -130,6 +162,7 @@ def keye_indexer_score_paged(
         BLOCK_H=block_h,
         BLOCK_D=block_d,
         BLOCK_N=block_n,
+        EXPONENT_BASE=-1 if packed_history is None else packed_history.exponent_base,
         num_warps=4,
         num_stages=2,
     )

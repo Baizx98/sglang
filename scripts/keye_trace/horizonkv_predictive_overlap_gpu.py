@@ -17,6 +17,7 @@ from horizonkv_activation_cache import digest, export, save
 from horizonkv_compact_gpu_replay import GPU, require_exclusive_device
 from horizonkv_layer_replay import ReplayData, ReplayLayer, graph_measure, initialize, load_layer, read_frames
 from horizonkv_mutable_host_rows import MutableRows
+from horizonkv_packed_index import PackedIndexHistory
 from horizonkv_packed_row import (
     ELEMENTS, ESCAPES, ESCAPE_START, bf16_words, block_directory, encode, expand_directory,
 )
@@ -59,6 +60,8 @@ SM_LATE_TRIGGERS = {f"async-both-packed-fixed-{suffix}-sm{sms}": trigger
                                             ("defer-score", "qk_norm_rope"),
                                             ("sort-defer-score", "qk_norm_rope"))
                     for sms in (16, 24, 32)}
+PACKED_INDEX_MODES = {f"async-both-packed-fixed-index-after-qk-sm{sms}": sms for sms in (16, 24, 32)}
+SM_LATE_TRIGGERS.update(dict.fromkeys(PACKED_INDEX_MODES, "qk_norm_rope"))
 SM_LATE_MODES = {mode: int(mode.rsplit("-sm", 1)[1]) for mode in SM_LATE_TRIGGERS}
 SM_PARTITION_MODES.update(SM_LATE_MODES)
 SOURCE_GATHER_MODES = {f"{execution}-packed-fixed-source{ctas}": ctas
@@ -262,12 +265,13 @@ class HostSource:
 
 class Pair:
     def __init__(self, source, target, candidate_width, mode, history=None, directory_credit=0,
-                 host_source=None, partition=None):
+                 host_source=None, partition=None, packed_index=None):
         self.source, self.target = source, target
         self.host_source = host_source
         self.mutable = None if history is None else history.mutable
         self.width = candidate_width
         self.mode = mode
+        self.packed_index = packed_index
         self.late_join = mode not in (*SERIAL_MODES, "async")
         self.pooled = POOLED_BUDGET.get(mode, 0)
         data = target.data
@@ -337,7 +341,7 @@ class Pair:
                 q, _, gates = indexer._get_q_k_w_bf16(previous_hidden, data.positions, False)
         return q, gates
 
-    def score_query(self, q, gates):
+    def score_query(self, q, gates, *, use_packed=True):
         data = self.target.data
         indexer = self.target.layer.self_attn.sa_indexer
         length = data.lengths - 1
@@ -345,6 +349,7 @@ class Pair:
             scores = keye_indexer_score_paged(
                 q, data.index, data.page_table, gates, length, indexer.softmax_scale,
                 block_n=FAST_PREDICT_MODES.get(self.mode, 128),
+                packed_history=self.packed_index if use_packed else None,
             )
         return scores, length
 
@@ -746,15 +751,23 @@ def main():
                                         capacity=CAPACITY + triton.cdiv(source_records.metadata_bytes, 2048))
     directory_credit = max((h.bytes for h in histories.values()), default=0)
     partitions = {requested: SMPartition(args.partition_library, requested) for requested in sm_requests}
+    packed_index = PackedIndexHistory(target_data.index) if set(args.modes) & PACKED_INDEX_MODES.keys() else None
     engines = {
         mode: Pair(source, target, args.width, mode,
                    histories[packed_layout(mode)] if mode in PACKED_MODES else None,
                    directory_credit,
                    packed_source if mode in BOTH_PACKED_MODES else
                    rebated_source if rebated_source is not None and mode.endswith("-rebate") else host_source,
-                   partition=partitions.get(SM_PARTITION_MODES.get(mode)))
+                   partition=partitions.get(SM_PARTITION_MODES.get(mode)),
+                   packed_index=packed_index if mode in PACKED_INDEX_MODES else None)
         for mode in args.modes
     }
+    if packed_index is not None:
+        packed_engine = next(engine for engine in engines.values() if engine.packed_index is not None)
+        query, gates = packed_engine.project_prediction(source.last_attention_input)
+        scores, _ = packed_engine.score_query(query, gates)
+        reference, _ = packed_engine.score_query(query, gates, use_packed=False)
+        assert torch.equal(scores, reference), "packed index history changed prediction scores"
     samples, _, pcie = (interleaved_times(engines, args.repeats, pcie_rounds=args.pcie_rounds)
                         if args.interleaved else ({}, [], []))
     probe_samples, paired_phases, _ = (interleaved_times(engines, args.repeats, phase_events=True,
@@ -817,6 +830,7 @@ def main():
                              source_cache_hbm_bytes=0 if active_source is None else active_source.working_bytes,
                              target_host_record_bytes=(sum(t.tensor.nbytes for t in engine.cache.host)
                                                        if history is None else history.source.tensor.nbytes),
+                             extra_prediction_index_hbm_bytes=0 if engine.packed_index is None else engine.packed_index.nbytes,
                              persistent_rows=engine.cache.capacity,
                              cache_metadata_bytes=engine.cache.metadata_bytes,
                              codec_metadata_bytes=0 if history is None else history.bytes,
@@ -854,6 +868,7 @@ def main():
         source_host=args.source_host, source_table_layer=args.source_table_layer,
         sm_partitions={requested: dict(main=p.counts[0], prediction=p.counts[1])
                        for requested, p in partitions.items()},
+        target_raw_index_hbm_bytes=target_data.index.nbytes,
         source_kv_hbm_bytes=(source.k.nbytes + source.v.nbytes if host_source is None else host_source.working_bytes),
         source_shared_scratch_bytes=(0 if host_source is None else sum(t.nbytes for t in host_source.cache.scratch)),
         scope="Source compute uses captured native selection, target projects and reranks real candidates.",
