@@ -42,13 +42,19 @@ SORT_PREDICT_MODES = ("async-packed-predict-sort", "async-packed-fixed-sort",
                       "async-packed-fixed-sort-during-gather", "async-packed-fixed-sort-split",
                       "async-packed-fixed-sort-main-priority", "async-packed-fixed-sort-sm16",
                       "async-both-packed-fixed-sort-copy-after-source",
-                      "async-both-packed-fixed-sort-after-qk-copy-after-source")
+                      "async-both-packed-fixed-sort-after-qk-copy-after-source",
+                      *(f"async-both-packed-fixed-sort-after-gather-sm{sms}" for sms in (16, 24, 32)))
 SM_PARTITION_MODES = {f"{execution}-packed-fixed-sm{sms}": sms
                       for execution in ("async", "ready") for sms in (8, 16, 24, 32, 40)}
 SM_PARTITION_MODES["async-packed-fixed-sort-sm16"] = 16
 SM_PARTITION_MODES.update({f"{execution}-both-packed-fixed-sm{sms}": sms
                            for execution in ("async", "ready") for sms in (16, 24, 32, 40)})
-SM_LATE_MODES = {f"async-both-packed-fixed-after-qk-sm{sms}": sms for sms in (16, 24, 32)}
+SM_LATE_TRIGGERS = {f"async-both-packed-fixed-{suffix}-sm{sms}": trigger
+                    for suffix, trigger in (("after-qk", "qk_norm_rope"),
+                                            ("after-gather", "after_gather"),
+                                            ("sort-after-gather", "after_gather"))
+                    for sms in (16, 24, 32)}
+SM_LATE_MODES = {mode: int(mode.rsplit("-sm", 1)[1]) for mode in SM_LATE_TRIGGERS}
 SM_PARTITION_MODES.update(SM_LATE_MODES)
 SOURCE_GATHER_MODES = {f"{execution}-packed-fixed-source{ctas}": ctas
                        for execution in ("async", "ready") for ctas in (42, 84, 168)}
@@ -83,7 +89,7 @@ LATE_PREDICTION_MODES = {
     "async-packed-fixed-radix-during-gather": "before_gather",
     "async-both-packed-fixed-after-qk": "qk_norm_rope",
     "async-both-packed-fixed-sort-after-qk-copy-after-source": "qk_norm_rope",
-    **dict.fromkeys(SM_LATE_MODES, "qk_norm_rope"),
+    **SM_LATE_TRIGGERS,
 }
 PACKED_MODES = ("async-packed", "ready-packed", "async-packed-pooled-512",
                 "async-packed-compact", "ready-packed-compact", "serial-packed-compact",

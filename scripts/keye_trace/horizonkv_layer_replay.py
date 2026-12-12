@@ -360,6 +360,8 @@ class ReplayLayer:
                 cachev = self.stagev.view(-1, self.kv_heads, 128)
         if on_gathered is not None:
             on_gathered()
+        if on_input is not None and on_input_at == "after_gather":
+            on_input(h)
         with self.span("attention"):
             output = keye_dsa_paged_attention(q.view(self.batch, self.q_heads, 128), cachek,
                                               cachev, slots, num_q_heads=self.q_heads, head_dim=128,
