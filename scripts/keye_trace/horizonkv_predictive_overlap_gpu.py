@@ -21,6 +21,7 @@ from horizonkv_packed_row import (
     ELEMENTS, ESCAPES, ESCAPE_START, bf16_words, block_directory, encode, expand_directory,
 )
 from horizonkv_packed_row_gpu import read_record
+from horizonkv_sm_partition import SMPartition
 from run_horizonkv_turn_live import L40S
 from sglang.srt.layers.attention.keye_topk.ampere_indexer import keye_indexer_score_paged
 from sglang.srt.layers.attention.keye_topk.predictive_prefetch_budget import PrefetchBudget
@@ -39,14 +40,18 @@ SCATTER_MODES = ("async-packed-scatter", "ready-packed-scatter")
 SORT_PREDICT_MODES = ("async-packed-predict-sort", "async-packed-fixed-sort",
                       "async-packed-fixed-sort-after-qk", "async-packed-fixed-sort-after-attention",
                       "async-packed-fixed-sort-during-gather", "async-packed-fixed-sort-split",
-                      "async-packed-fixed-sort-main-priority")
+                      "async-packed-fixed-sort-main-priority", "async-packed-fixed-sort-sm16")
+SM_PARTITION_MODES = {f"{execution}-packed-fixed-sm{sms}": sms
+                      for execution in ("async", "ready") for sms in (8, 16, 24, 32)}
+SM_PARTITION_MODES["async-packed-fixed-sort-sm16"] = 16
 SOURCE_GATHER_MODES = {f"{execution}-packed-fixed-source{ctas}": ctas
                        for execution in ("async", "ready") for ctas in (42, 84, 168)}
 RADIX_PREDICT_MODES = ("async-packed-fixed-radix", "async-packed-fixed-radix-after-qk",
                         "async-packed-fixed-radix-during-gather")
 BOTH_PACKED_MODES = ("async-both-packed-fixed", "ready-both-packed-fixed", "serial-both-packed-fixed")
 FIXED_MODES = ("async-packed-fixed", "ready-packed-fixed", "serial-packed-fixed",
-               *SORT_PREDICT_MODES[1:], *SOURCE_GATHER_MODES, *RADIX_PREDICT_MODES, *BOTH_PACKED_MODES)
+               *(mode for mode in SORT_PREDICT_MODES[1:] if mode not in SM_PARTITION_MODES),
+               *SOURCE_GATHER_MODES, *RADIX_PREDICT_MODES, *BOTH_PACKED_MODES, *SM_PARTITION_MODES)
 FAST_PREDICT_MODES = {"async-packed-predict64": 64, "async-packed-predict128": 128,
                       "async-packed-predict256": 256, "async-packed-predict512": 512}
 PRIORITY_MODES = ("async-packed-compact-main-priority", "ready-packed-compact-main-priority",
@@ -227,7 +232,7 @@ class HostSource:
 
 class Pair:
     def __init__(self, source, target, candidate_width, mode, history=None, directory_credit=0,
-                 host_source=None):
+                 host_source=None, partition=None):
         self.source, self.target = source, target
         self.host_source = host_source
         self.mutable = None if history is None else history.mutable
@@ -242,8 +247,13 @@ class Pair:
                        if mode in PREFIX_MODES else None)
         host = tuple(x.flatten(0, 1) for x in (data.hostk, data.hostv))
         scratch_rows = data.batch * (2048 + WIDTH) - CAPACITY
-        self.prediction_stream = None if mode in SERIAL_MODES else torch.cuda.Stream()
-        self.copy_stream = torch.cuda.Stream()
+        self.partition = partition
+        if partition is None:
+            self.prediction_stream = None if mode in SERIAL_MODES else torch.cuda.Stream()
+            self.copy_stream = torch.cuda.Stream()
+        else:
+            self.prediction_stream = partition.prediction
+            self.copy_stream = partition.copy
         self.published = torch.cuda.Event()
         cache = dict(ranked=False, selector="bucket", prefetch_stream=self.copy_stream, packed_rank=True,
                      compact_host=mode in COMPACT_MODES)
@@ -264,6 +274,17 @@ class Pair:
         self.seed = ResidentSeed(self.cache, data, host)
         self.frozen = self.predict(source.last_attention_input) if mode.startswith("ready-") else None
         self.timeline = None
+
+    def run_eager(self):
+        self.reset()
+        if self.partition is None:
+            return self.run()
+        caller = torch.cuda.current_stream()
+        self.partition.main.wait_stream(caller)
+        with torch.cuda.stream(self.partition.main):
+            output = self.run()
+        caller.wait_stream(self.partition.main)
+        return output
 
     def reset(self):
         self.source.reset()
@@ -504,13 +525,14 @@ def interleaved_times(engines, repeats, *, phase_events=False, pcie_rounds=0):
     for mode, engine in engines.items():
         require_exclusive_device()
         for _ in range(3):
-            engine.reset()
-            engine.run()
+            engine.run_eager()
         torch.cuda.synchronize()
         engine.reset()
         use_node_priority = mode in PRIORITY_MODES
         graph = torch.cuda.CUDAGraph(keep_graph=use_node_priority)
         stream = torch.cuda.Stream(priority=-1) if use_node_priority else None
+        if engine.partition is not None:
+            stream = engine.partition.main
         runners = engine.source, engine.target
         for runner in runners:
             runner.stage_events = []
@@ -551,8 +573,9 @@ def interleaved_times(engines, repeats, *, phase_events=False, pcie_rounds=0):
                 if reference is None:
                     reference = tuple(value.clone() for value in output)
                 else:
-                    assert all(torch.equal(actual, expected)
-                               for actual, expected in zip(output, reference, strict=True))
+                    names = ("ordered candidates", "target Top-k", "output", "residual")
+                    for name, actual, expected in zip(names, output, reference, strict=True):
+                        assert torch.equal(actual, expected), f"{mode}: graph {name} differs"
     pcie = sample_pcie(engines, graphs, pcie_rounds, rng) if pcie_rounds else []
     require_exclusive_device()
     return samples, phases, pcie
@@ -581,6 +604,7 @@ def main():
                         help="Resolve the source layer's captured Top-k with live raw host demand")
     parser.add_argument("--source-table-layer", type=int,
                         help="Frozen codebook to use when packing the source layer")
+    parser.add_argument("--partition-library", type=Path, help="Compiled CUDA green context shim")
     parser.add_argument("--pcie-rounds", type=int, default=0,
                         help="Collect separate NVML traffic samples during sustained replay")
     args = parser.parse_args()
@@ -598,6 +622,9 @@ def main():
         parser.error("The host source uses a shared bypass, which is separate from the slot-swap experiment")
     if not args.source_host and any(mode in SOURCE_GATHER_MODES for mode in args.modes):
         parser.error("Source demand CTA limits require --source-host")
+    sm_requests = sorted({SM_PARTITION_MODES[mode] for mode in args.modes if mode in SM_PARTITION_MODES})
+    if sm_requests and (args.partition_library is None or not args.interleaved or not args.source_host):
+        parser.error("SM partitions require --partition-library, --interleaved, and --source-host")
     both_packed = any(mode in BOTH_PACKED_MODES for mode in args.modes)
     if both_packed and (not args.source_host or args.source_table_layer is None):
         parser.error("Packing both layers requires --source-host and --source-table-layer")
@@ -651,12 +678,14 @@ def main():
             rebated_source = HostSource(source_data, scratch=scratch,
                                         capacity=CAPACITY + triton.cdiv(source_records.metadata_bytes, 2048))
     directory_credit = max((h.bytes for h in histories.values()), default=0)
+    partitions = {requested: SMPartition(args.partition_library, requested) for requested in sm_requests}
     engines = {
         mode: Pair(source, target, args.width, mode,
                    histories[packed_layout(mode)] if mode in PACKED_MODES else None,
                    directory_credit,
                    packed_source if mode in BOTH_PACKED_MODES else
-                   rebated_source if rebated_source is not None and mode.endswith("-rebate") else host_source)
+                   rebated_source if rebated_source is not None and mode.endswith("-rebate") else host_source,
+                   partition=partitions.get(SM_PARTITION_MODES.get(mode)))
         for mode in args.modes
     }
     samples, _, pcie = (interleaved_times(engines, args.repeats, pcie_rounds=args.pcie_rounds)
@@ -684,12 +713,14 @@ def main():
             torch.cuda.synchronize()
             measured = {"elapsed_us": [None], "probe_component_spans": []}
             results = tuple(x.clone() for x in captured)
+        elif engine.partition is not None:
+            measured = {"elapsed_us": [], "probe_component_spans": []}
+            results = engine.run_eager()
         else:
             measured, results = graph_measure(
                 engine.run, engine.reset, (source, target), repeats=0 if samples else args.repeats
             )
-        engine.reset()
-        engine.run()
+        engine.run_eager()
         torch.cuda.synchronize()
         if output is None:
             output, indices, candidates = results, target.last_topk.clone(), engine.indices.clone()
@@ -751,10 +782,14 @@ def main():
         paired_phases=args.paired_phases,
         pcie_rounds=args.pcie_rounds,
         source_host=args.source_host, source_table_layer=args.source_table_layer,
+        sm_partitions={requested: dict(main=p.counts[0], prediction=p.counts[1])
+                       for requested, p in partitions.items()},
         source_kv_hbm_bytes=(source.k.nbytes + source.v.nbytes if host_source is None else host_source.working_bytes),
         source_shared_scratch_bytes=(0 if host_source is None else sum(t.nbytes for t in host_source.cache.scratch)),
         scope="Source compute uses captured native selection, target projects and reranks real candidates.",
     ))
+    for partition in partitions.values():
+        partition.close()
 
 
 if __name__ == "__main__":
