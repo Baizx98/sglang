@@ -48,6 +48,8 @@ SM_PARTITION_MODES = {f"{execution}-packed-fixed-sm{sms}": sms
 SM_PARTITION_MODES["async-packed-fixed-sort-sm16"] = 16
 SM_PARTITION_MODES.update({f"{execution}-both-packed-fixed-sm{sms}": sms
                            for execution in ("async", "ready") for sms in (16, 24, 32, 40)})
+SM_LATE_MODES = {f"async-both-packed-fixed-after-qk-sm{sms}": sms for sms in (16, 24, 32)}
+SM_PARTITION_MODES.update(SM_LATE_MODES)
 SOURCE_GATHER_MODES = {f"{execution}-packed-fixed-source{ctas}": ctas
                        for execution in ("async", "ready") for ctas in (42, 84, 168)}
 RADIX_PREDICT_MODES = ("async-packed-fixed-radix", "async-packed-fixed-radix-after-qk",
@@ -64,7 +66,8 @@ FIXED_MODES = ("async-packed-fixed", "ready-packed-fixed", "serial-packed-fixed"
                *SOURCE_GATHER_MODES, *RADIX_PREDICT_MODES, *BOTH_PACKED_MODES,
                *(mode for mode in SM_PARTITION_MODES if mode not in BOTH_PACKED_MODES))
 FAST_PREDICT_MODES = {"async-packed-predict64": 64, "async-packed-predict128": 128,
-                      "async-packed-predict256": 256, "async-packed-predict512": 512}
+                      "async-packed-predict256": 256, "async-packed-predict512": 512,
+                      **dict.fromkeys(SM_LATE_MODES, 128)}
 PRIORITY_MODES = ("async-packed-compact-main-priority", "ready-packed-compact-main-priority",
                   "async-packed-fixed-main-priority", "ready-packed-fixed-main-priority",
                   "async-packed-fixed-sort-main-priority")
@@ -80,15 +83,18 @@ LATE_PREDICTION_MODES = {
     "async-packed-fixed-radix-during-gather": "before_gather",
     "async-both-packed-fixed-after-qk": "qk_norm_rope",
     "async-both-packed-fixed-sort-after-qk-copy-after-source": "qk_norm_rope",
+    **dict.fromkeys(SM_LATE_MODES, "qk_norm_rope"),
 }
 PACKED_MODES = ("async-packed", "ready-packed", "async-packed-pooled-512",
                 "async-packed-compact", "ready-packed-compact", "serial-packed-compact",
                 *PACKED_CTA_MODES, *SCATTER_MODES, *FIXED_MODES, *LATE_PREDICTION_MODES,
-                *FAST_PREDICT_MODES, SORT_PREDICT_MODES[0], *PRIORITY_MODES)
+                *(mode for mode in FAST_PREDICT_MODES if mode not in SM_LATE_MODES),
+                SORT_PREDICT_MODES[0], *PRIORITY_MODES)
 COMPACT_MODES = ("async-raw-compact", "async-packed-compact", "async-raw-compact-rebate",
                  "ready-raw-compact", "ready-packed-compact", "serial-packed-compact",
                  *PACKED_CTA_MODES, *SCATTER_MODES, *FIXED_MODES, *LATE_PREDICTION_MODES,
-                 *FAST_PREDICT_MODES, SORT_PREDICT_MODES[0], *PRIORITY_MODES)
+                 *(mode for mode in FAST_PREDICT_MODES if mode not in SM_LATE_MODES),
+                 SORT_PREDICT_MODES[0], *PRIORITY_MODES)
 PREFIX_MODES = ("async-pooled-512-prefix", "async-packed-pooled-512")
 SWAP_MODES = ("async-swap", "ready-swap")
 POOLED_BUDGET = {"async-pooled-512": 512, "async-pooled-1024": 1024,
@@ -544,7 +550,7 @@ def sample_pcie(engines, graphs, rounds, rng):
         pynvml.nvmlShutdown()
 
 
-def interleaved_times(engines, repeats, *, phase_events=False, pcie_rounds=0):
+def interleaved_times(engines, repeats, *, phase_events=False, light_probe=False, pcie_rounds=0):
     """Capture once per mode and compare all modes within each timing round."""
     graphs = {}
     for mode, engine in engines.items():
@@ -562,6 +568,8 @@ def interleaved_times(engines, repeats, *, phase_events=False, pcie_rounds=0):
         for runner in runners:
             runner.stage_events = []
             runner.record_stages = phase_events
+            runner.stage_filter = ({"predict_target", "kv_resolve_gather", "candidate_wait"}
+                                   if light_probe else None)
         with torch.cuda.graph(graph, stream=stream):
             output = engine.run()
         if use_node_priority:
@@ -570,6 +578,7 @@ def interleaved_times(engines, repeats, *, phase_events=False, pcie_rounds=0):
                   for name, start, end in runner.stage_events]
         for runner in runners:
             runner.record_stages = False
+            runner.stage_filter = None
         graphs[mode] = graph, (engine.indices, engine.target.last_topk, *output), events
     rng = np.random.default_rng(20261210)
     modes = list(engines)
@@ -625,6 +634,7 @@ def main():
     parser.add_argument("--functional", action="store_true", help="Verify eager and graph behavior on L40S")
     parser.add_argument("--interleaved", action="store_true", help="Randomize mode order within each timing round")
     parser.add_argument("--paired-phases", action="store_true", help="Probe a separate interleaved graph per mode")
+    parser.add_argument("--light-probe", action="store_true", help="Only time gathers and prediction dependencies")
     parser.add_argument("--source-host", action="store_true",
                         help="Resolve the source layer's captured Top-k with live raw host demand")
     parser.add_argument("--source-table-layer", type=int,
@@ -639,6 +649,8 @@ def main():
         parser.error("Interleaved measurements require the A6000 timing mode")
     if args.paired_phases and not args.interleaved:
         parser.error("Paired phase probes require interleaved measurements")
+    if args.light_probe and not args.paired_phases:
+        parser.error("Light probes require --paired-phases")
     if any(mode in PRIORITY_MODES for mode in args.modes) and not args.interleaved:
         parser.error("Per-node stream priorities require deterministic interleaved CUDA graphs")
     if args.pcie_rounds < 0 or (args.pcie_rounds and not args.interleaved):
@@ -715,7 +727,8 @@ def main():
     }
     samples, _, pcie = (interleaved_times(engines, args.repeats, pcie_rounds=args.pcie_rounds)
                         if args.interleaved else ({}, [], []))
-    probe_samples, paired_phases, _ = (interleaved_times(engines, args.repeats, phase_events=True)
+    probe_samples, paired_phases, _ = (interleaved_times(engines, args.repeats, phase_events=True,
+                                                         light_probe=args.light_probe)
                                        if args.paired_phases else ({}, [], []))
     output, indices, candidates = None, None, None
     rows, phases = [], []
@@ -806,6 +819,7 @@ def main():
         functional_only=args.functional,
         interleaved=args.interleaved, seed=20261210 if args.interleaved else None,
         paired_phases=args.paired_phases,
+        light_probe=args.light_probe,
         pcie_rounds=args.pcie_rounds,
         source_host=args.source_host, source_table_layer=args.source_table_layer,
         sm_partitions={requested: dict(main=p.counts[0], prediction=p.counts[1])

@@ -178,6 +178,7 @@ class ReplayLayer:
         self.prefcounts = torch.zeros(self.batch, device="cuda", dtype=torch.int32)
         self.workspace = KeyeDSAWorkspace()
         self.record_stages = False
+        self.stage_filter = None
         self.stage_events = []
         self.prefetch_done = None
         self.prefetch_stream = None
@@ -243,7 +244,7 @@ class ReplayLayer:
 
     @contextmanager
     def span(self, name):
-        if not self.record_stages:
+        if not self.record_stages or (self.stage_filter is not None and name not in self.stage_filter):
             yield
             return
         start, end = (torch.cuda.Event(enable_timing=True, external=True),
