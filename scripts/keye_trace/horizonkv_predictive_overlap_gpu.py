@@ -40,7 +40,9 @@ SCATTER_MODES = ("async-packed-scatter", "ready-packed-scatter")
 SORT_PREDICT_MODES = ("async-packed-predict-sort", "async-packed-fixed-sort",
                       "async-packed-fixed-sort-after-qk", "async-packed-fixed-sort-after-attention",
                       "async-packed-fixed-sort-during-gather", "async-packed-fixed-sort-split",
-                      "async-packed-fixed-sort-main-priority", "async-packed-fixed-sort-sm16")
+                      "async-packed-fixed-sort-main-priority", "async-packed-fixed-sort-sm16",
+                      "async-both-packed-fixed-sort-copy-after-source",
+                      "async-both-packed-fixed-sort-after-qk-copy-after-source")
 SM_PARTITION_MODES = {f"{execution}-packed-fixed-sm{sms}": sms
                       for execution in ("async", "ready") for sms in (8, 16, 24, 32)}
 SM_PARTITION_MODES["async-packed-fixed-sort-sm16"] = 16
@@ -48,9 +50,14 @@ SOURCE_GATHER_MODES = {f"{execution}-packed-fixed-source{ctas}": ctas
                        for execution in ("async", "ready") for ctas in (42, 84, 168)}
 RADIX_PREDICT_MODES = ("async-packed-fixed-radix", "async-packed-fixed-radix-after-qk",
                         "async-packed-fixed-radix-during-gather")
-BOTH_PACKED_MODES = ("async-both-packed-fixed", "ready-both-packed-fixed", "serial-both-packed-fixed")
+DEFER_COPY_MODES = ("async-both-packed-fixed-copy-after-source",
+                    "async-both-packed-fixed-sort-copy-after-source",
+                    "async-both-packed-fixed-sort-after-qk-copy-after-source")
+BOTH_PACKED_MODES = ("async-both-packed-fixed", "ready-both-packed-fixed", "serial-both-packed-fixed",
+                     *DEFER_COPY_MODES, "async-both-packed-fixed-after-qk")
 FIXED_MODES = ("async-packed-fixed", "ready-packed-fixed", "serial-packed-fixed",
-               *(mode for mode in SORT_PREDICT_MODES[1:] if mode not in SM_PARTITION_MODES),
+               *(mode for mode in SORT_PREDICT_MODES[1:]
+                 if mode not in SM_PARTITION_MODES and mode not in BOTH_PACKED_MODES),
                *SOURCE_GATHER_MODES, *RADIX_PREDICT_MODES, *BOTH_PACKED_MODES, *SM_PARTITION_MODES)
 FAST_PREDICT_MODES = {"async-packed-predict64": 64, "async-packed-predict128": 128,
                       "async-packed-predict256": 256, "async-packed-predict512": 512}
@@ -67,6 +74,8 @@ LATE_PREDICTION_MODES = {
     "async-packed-fixed-sort-split": "before_gather",
     "async-packed-fixed-radix-after-qk": "qk_norm_rope",
     "async-packed-fixed-radix-during-gather": "before_gather",
+    "async-both-packed-fixed-after-qk": "qk_norm_rope",
+    "async-both-packed-fixed-sort-after-qk-copy-after-source": "qk_norm_rope",
 }
 PACKED_MODES = ("async-packed", "ready-packed", "async-packed-pooled-512",
                 "async-packed-compact", "ready-packed-compact", "serial-packed-compact",
@@ -384,8 +393,17 @@ class Pair:
                         torch.where(valid, -lane, -ranked.numel()), self.pooled, sorted=False
                     )
                     physical = ranked[selected].masked_fill(priority == -ranked.numel(), -1)
-                self.cache.issue(physical.contiguous())
+                self.planned_prefetch = physical.contiguous()
+                if self.mode not in DEFER_COPY_MODES:
+                    self.cache.issue(self.planned_prefetch)
             self.published.record()
+
+    def issue_after_source_gather(self):
+        # Await the completed source read on the copy path without stalling
+        # the predictor or forcing Attention to wait for target prefetch.
+        self.copy_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self.prediction_stream), self.source.span("submit_prefetch"):
+            self.cache.issue(self.planned_prefetch)
 
     def candidates(self):
         with self.target.span("candidate_wait"):
@@ -409,8 +427,11 @@ class Pair:
             self.host_source.cache.demand_cta_limit = SOURCE_GATHER_MODES.get(self.mode, 336)
         trigger = LATE_PREDICTION_MODES.get(self.mode, "input_norm")
         split = self.mode == "async-packed-fixed-sort-split"
+        on_gathered = self.issue if split else None
+        if self.mode in DEFER_COPY_MODES:
+            on_gathered = self.issue_after_source_gather
         h, residual = self.source.forward(on_input=self.score_while_gathering if split else self.issue,
-                                          on_input_at=trigger, on_gathered=self.issue if split else None,
+                                          on_input_at=trigger, on_gathered=on_gathered,
                                           shared=self.host_source,
                                           store_current=None if self.host_source is None else self.host_source.store_current)
         store_current = self.store_packed_current if self.mutable is not None else None
@@ -762,7 +783,8 @@ def main():
     else:
         require_exclusive_device()
         export(args.out / "gpu-timings.csv", rows)
-        export(args.out / "gpu-phases.csv", phases)
+        if phases:
+            export(args.out / "gpu-phases.csv", phases)
         if paired_phases:
             export(args.out / "gpu-paired-phases.csv", paired_phases)
             export(args.out / "gpu-probe-timings.csv", [dict(mode=mode, trial=t, elapsed_us=elapsed)
