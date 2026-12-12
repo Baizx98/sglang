@@ -61,6 +61,9 @@ def main():
     parser.add_argument("--port", type=int, default=31121)
     parser.add_argument("--startup-timeout", type=int, default=900)
     parser.add_argument("--single-l40s", action="store_true")
+    parser.add_argument("--max-total-tokens", type=int, default=140000)
+    parser.add_argument("--cpu-offload-gb", type=int, default=34,
+                        help="Offload allowance for single-L40S input collection")
     parser.add_argument("--quiet-notify", action="store_true")
     args = parser.parse_args()
     root = args.run_dir.resolve()
@@ -73,15 +76,19 @@ def main():
         return
     if manifest["input_gpus"] != gpus or tuple(manifest.get("layers", args.layers)) != tuple(args.layers):
         parser.error("GPU selection or layers differ from the frozen capture")
+    longest = max(row["prompt_tokens"] for wave in manifest["waves"] for row in wave["rows"])
+    if args.max_total_tokens < longest + args.steps + 8:
+        parser.error("The token pool must fit the longest frozen prompt and generated tokens")
     inventory(gpus, require_idle=True)
     command = [sys.executable, "-m", "sglang.launch_server", "--model-path", "/Tan/model/Keye-VL-2.0-30B-A3B",
                "--trust-remote-code", "--host", "127.0.0.1", "--port", str(args.port), "--tp-size", str(len(gpus)),
-               "--attention-backend", "keye_sa", "--context-length", "131328", "--max-total-tokens", "140000",
+               "--attention-backend", "keye_sa", "--context-length", "131328",
+               "--max-total-tokens", str(args.max_total_tokens),
                "--max-running-requests", "1", "--chunked-prefill-size", "1024", "--mem-fraction-static", "0.85",
                "--disable-cuda-graph", "--disable-custom-all-reduce", "--disable-radix-cache",
                "--disable-overlap-schedule", "--dtype", "bfloat16", "--random-seed", "20261014"]
     if args.single_l40s:
-        command.extend(("--cpu-offload-gb", "34", "--skip-server-warmup"))
+        command.extend(("--cpu-offload-gb", str(args.cpu_offload_gb), "--skip-server-warmup"))
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=",".join(gpus), KEYE_SM80_DSA="1",
                KEYE_SM80_EXACT_TOPK="1", KEYE_LAYER_REPLAY_DIR=str(root / "fixtures"),
                KEYE_LAYER_REPLAY_LAYERS=",".join(map(str, args.layers)),
