@@ -8,6 +8,11 @@ import triton.language as tl
 
 
 @triton.jit
+def _restore_index_word(low, exponent):
+    return ((low & 127) | ((low & 128) << 8) | (exponent << 7)).to(tl.uint16)
+
+
+@triton.jit
 def _load_index_keys(Key, Groups, Mantissas, Exponents, Escaped, slot, offs_d, valid,
                      stride_ks, stride_kd, EXPONENT_BASE: tl.constexpr):
     if EXPONENT_BASE < 0:
@@ -18,15 +23,17 @@ def _load_index_keys(Key, Groups, Mantissas, Exponents, Escaped, slot, offs_d, v
         packed = group >= 0
         packed_row = (tl.maximum(group, 0) * 4 + slot % 4).to(tl.int64)
         escaped_row = (tl.maximum(-1 - group, 0) * 4 + slot % 4).to(tl.int64)
-        low = tl.load(Mantissas + packed_row[:, None] * 64 + offs_d[None, :],
-                      valid & packed[:, None], 0).to(tl.uint16)
-        exponent_byte = tl.load(Exponents + packed_row[:, None] * 32 + offs_d[None, :] // 2,
-                              valid & packed[:, None], 0).to(tl.uint16)
-        exponent = ((exponent_byte >> ((offs_d[None, :] % 2) * 4)) & 15) + EXPONENT_BASE
-        words = (low & 127) | ((low & 128) << 8) | (exponent << 7)
+        first_valid, second_valid = tl.split(tl.reshape(valid, (slot.shape[0], 32, 2)))
+        pair_valid = (first_valid | second_valid) & packed[:, None]
+        pair_offset = packed_row[:, None] * 32 + tl.arange(0, 32)[None, :]
+        lows = tl.load(Mantissas.to(tl.pointer_type(tl.uint16)) + pair_offset, pair_valid, 0)
+        codes = tl.load(Exponents + pair_offset, pair_valid, 0).to(tl.uint16)
+        first = _restore_index_word(lows, (codes & 15) + EXPONENT_BASE)
+        second = _restore_index_word(lows >> 8, (codes >> 4) + EXPONENT_BASE)
+        words = tl.interleave(first, second)
         escaped = tl.load(Escaped + escaped_row[:, None] * 64 + offs_d[None, :],
                           valid & ~packed[:, None], 0).to(tl.uint16, bitcast=True)
-        return tl.where(packed[:, None], words, escaped).to(tl.uint16).to(tl.bfloat16, bitcast=True)
+        return tl.where(packed[:, None], words, escaped).to(tl.bfloat16, bitcast=True)
 
 
 @triton.jit
