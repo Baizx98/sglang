@@ -42,14 +42,17 @@ SORT_PREDICT_MODES = ("async-packed-predict-sort", "async-packed-fixed-sort",
                       "async-packed-fixed-sort-main-priority")
 SOURCE_GATHER_MODES = {f"{execution}-packed-fixed-source{ctas}": ctas
                        for execution in ("async", "ready") for ctas in (42, 84, 168)}
+RADIX_PREDICT_MODES = ("async-packed-fixed-radix", "async-packed-fixed-radix-after-qk",
+                        "async-packed-fixed-radix-during-gather")
+BOTH_PACKED_MODES = ("async-both-packed-fixed", "ready-both-packed-fixed", "serial-both-packed-fixed")
 FIXED_MODES = ("async-packed-fixed", "ready-packed-fixed", "serial-packed-fixed",
-               *SORT_PREDICT_MODES[1:], *SOURCE_GATHER_MODES)
+               *SORT_PREDICT_MODES[1:], *SOURCE_GATHER_MODES, *RADIX_PREDICT_MODES, *BOTH_PACKED_MODES)
 FAST_PREDICT_MODES = {"async-packed-predict64": 64, "async-packed-predict128": 128,
                       "async-packed-predict256": 256, "async-packed-predict512": 512}
 PRIORITY_MODES = ("async-packed-compact-main-priority", "ready-packed-compact-main-priority",
                   "async-packed-fixed-main-priority", "ready-packed-fixed-main-priority",
                   "async-packed-fixed-sort-main-priority")
-SERIAL_MODES = ("serial", "serial-packed-compact", "serial-packed-fixed")
+SERIAL_MODES = ("serial", "serial-packed-compact", "serial-packed-fixed", "serial-both-packed-fixed")
 LATE_PREDICTION_MODES = {
     "async-packed-after-qk": "qk_norm_rope",
     "async-packed-after-attention": "attention",
@@ -57,6 +60,8 @@ LATE_PREDICTION_MODES = {
     "async-packed-fixed-sort-after-attention": "attention",
     "async-packed-fixed-sort-during-gather": "before_gather",
     "async-packed-fixed-sort-split": "before_gather",
+    "async-packed-fixed-radix-after-qk": "qk_norm_rope",
+    "async-packed-fixed-radix-during-gather": "before_gather",
 }
 PACKED_MODES = ("async-packed", "ready-packed", "async-packed-pooled-512",
                 "async-packed-compact", "ready-packed-compact", "serial-packed-compact",
@@ -190,18 +195,21 @@ class ResidentSeed:
 
 
 class HostSource:
-    """Resolve the source layer's captured current Top-k through live raw host KV."""
+    """Resolve the source layer's captured current Top-k through live host KV."""
 
-    def __init__(self, data):
+    def __init__(self, data, *, capacity=CAPACITY, scratch=None, packed=None):
         host = tuple(x.flatten(0, 1) for x in (data.hostk, data.hostv))
         # The target may write the first bank while the source reads its bypass.
         # Both layers use the same bypass only after the prior attention completes.
         scratch_rows = data.batch * (2048 + WIDTH) - CAPACITY
-        scratch = tuple(torch.empty((scratch_rows, *x.shape[1:]), device="cuda", dtype=x.dtype)
-                        for x in host)
-        self.cache = SharedLiveCache(host, CAPACITY, data.batch, WIDTH, scratch, ranked=False,
-                                     selector="bucket", packed_rank=True, compact_host=True)
+        if scratch is None:
+            scratch = tuple(torch.empty((scratch_rows, *x.shape[1:]), device="cuda", dtype=x.dtype)
+                            for x in host)
+        self.cache = SharedLiveCache(host, capacity, data.batch, WIDTH, scratch, ranked=False,
+                                     selector="bucket", packed_rank=True, compact_host=True,
+                                     packed_host=packed)
         self.seed = ResidentSeed(self.cache, data, host)
+        self.store_current = None if packed is None else self.cache.write_decode_rows
 
     def invalidate(self, current):
         self.cache.invalidate(current)
@@ -209,6 +217,12 @@ class HostSource:
     @property
     def working_bytes(self):
         return sum(t.nbytes for t in self.cache.resident) + self.cache.metadata_bytes
+
+    def demand_bytes(self):
+        rows = int(self.cache.counters[2])
+        if self.cache.packed_host is None:
+            return rows * 2048
+        return self.cache.packed_host.payload_bytes(self.cache.direct[0][:rows])
 
 
 class Pair:
@@ -264,7 +278,7 @@ class Pair:
         data = self.target.data
         indexer = self.target.layer.self_attn.sa_indexer
         radix_sort = self.mode in SORT_PREDICT_MODES
-        fast = self.mode in FAST_PREDICT_MODES or radix_sort
+        fast = self.mode in FAST_PREDICT_MODES or radix_sort or self.mode in RADIX_PREDICT_MODES
         with self.source.span("predict_query"):
             if fast:
                 q, gates = indexer.project_lookahead_bf16(previous_hidden, data.positions)
@@ -281,11 +295,16 @@ class Pair:
     def rank_prediction(self, scores, length):
         indexer = self.target.layer.self_attn.sa_indexer
         radix_sort = self.mode in SORT_PREDICT_MODES
-        fast = self.mode in FAST_PREDICT_MODES or radix_sort
+        radix_select = self.mode in RADIX_PREDICT_MODES
+        fast = self.mode in FAST_PREDICT_MODES or radix_sort or radix_select
         with self.source.span("predict_topk"):
             if fast and scores.shape[1] >= self.width - 1:
                 # The paged scorer has already masked the unallocated suffix.
-                if radix_sort:
+                if radix_select:
+                    from flashinfer import top_k
+
+                    values, indices = top_k(scores, self.width - 1, sorted=True, deterministic=True)
+                elif radix_sort:
                     values, indices = torch.sort(scores, dim=-1, descending=True, stable=True)
                     values, indices = values[:, :self.width - 1], indices[:, :self.width - 1]
                 else:
@@ -371,7 +390,8 @@ class Pair:
         split = self.mode == "async-packed-fixed-sort-split"
         h, residual = self.source.forward(on_input=self.score_while_gathering if split else self.issue,
                                           on_input_at=trigger, on_gathered=self.issue if split else None,
-                                          shared=self.host_source)
+                                          shared=self.host_source,
+                                          store_current=None if self.host_source is None else self.host_source.store_current)
         store_current = self.store_packed_current if self.mutable is not None else None
         result = self.target.forward(h, residual, get_candidates=self.candidates, shared=self,
                                      store_current=store_current)
@@ -559,6 +579,8 @@ def main():
     parser.add_argument("--paired-phases", action="store_true", help="Probe a separate interleaved graph per mode")
     parser.add_argument("--source-host", action="store_true",
                         help="Resolve the source layer's captured Top-k with live raw host demand")
+    parser.add_argument("--source-table-layer", type=int,
+                        help="Frozen codebook to use when packing the source layer")
     parser.add_argument("--pcie-rounds", type=int, default=0,
                         help="Collect separate NVML traffic samples during sustained replay")
     args = parser.parse_args()
@@ -576,6 +598,9 @@ def main():
         parser.error("The host source uses a shared bypass, which is separate from the slot-swap experiment")
     if not args.source_host and any(mode in SOURCE_GATHER_MODES for mode in args.modes):
         parser.error("Source demand CTA limits require --source-host")
+    both_packed = any(mode in BOTH_PACKED_MODES for mode in args.modes)
+    if both_packed and (not args.source_host or args.source_table_layer is None):
+        parser.error("Packing both layers requires --source-host and --source-table-layer")
     if not args.functional:
         require_exclusive_device()
     config = initialize()
@@ -608,19 +633,30 @@ def main():
     else:
         source.forward()
     histories = {}
+    packed_source = rebated_source = None
     if args.tables is not None:
         with np.load(args.tables) as tables:
             table = tables[f"layer{args.layer:02d}"]
+            if both_packed:
+                source_table = tables[f"layer{args.source_table_layer:02d}"]
         formats = {packed_layout(mode) for mode in args.modes if mode in PACKED_MODES}
         if not formats and any(mode.endswith("-rebate") for mode in args.modes):
             formats.add("blocked")
         for layout in sorted(formats):
             histories[layout] = PackedHistory(target_data, table, layout)
+        if both_packed:
+            source_records = PackedHistory(source_data, source_table, "fixed").mutable
+            scratch = host_source.cache.scratch
+            packed_source = HostSource(source_data, scratch=scratch, packed=source_records)
+            rebated_source = HostSource(source_data, scratch=scratch,
+                                        capacity=CAPACITY + triton.cdiv(source_records.metadata_bytes, 2048))
     directory_credit = max((h.bytes for h in histories.values()), default=0)
     engines = {
         mode: Pair(source, target, args.width, mode,
                    histories[packed_layout(mode)] if mode in PACKED_MODES else None,
-                   directory_credit, host_source)
+                   directory_credit,
+                   packed_source if mode in BOTH_PACKED_MODES else
+                   rebated_source if rebated_source is not None and mode.endswith("-rebate") else host_source)
         for mode in args.modes
     }
     samples, _, pcie = (interleaved_times(engines, args.repeats, pcie_rounds=args.pcie_rounds)
@@ -669,7 +705,8 @@ def main():
         pf, demand = pf[pf >= 0], demand[demand >= 0]
         pb = len(pf) * 2048 if history is None else int(history.sizes_for(pf).sum())
         db = len(demand) * 2048 if history is None else int(history.sizes_for(demand).sum())
-        source_db = (0 if host_source is None else int(host_source.cache.counters[2]) * 2048)
+        active_source = engine.host_source
+        source_db = 0 if active_source is None else active_source.demand_bytes()
         promotions = int((engine.cache.promote[0][:4 * 2048] >= 0).sum())
         buffers = (*engine.cache.resident, *engine.cache.scratch)
         if engine.swap_arena is not None:
@@ -678,6 +715,7 @@ def main():
             rows.append(dict(mode=mode, trial=trial, elapsed_us=time, prefetched_rows=len(pf),
                              demand_rows=len(demand), prefetch_bytes=pb, demand_bytes=db,
                              source_demand_bytes=source_db,
+                             source_cache_hbm_bytes=0 if active_source is None else active_source.working_bytes,
                              target_host_record_bytes=(sum(t.tensor.nbytes for t in engine.cache.host)
                                                        if history is None else history.source.tensor.nbytes),
                              persistent_rows=engine.cache.capacity,
@@ -712,7 +750,7 @@ def main():
         interleaved=args.interleaved, seed=20261210 if args.interleaved else None,
         paired_phases=args.paired_phases,
         pcie_rounds=args.pcie_rounds,
-        source_host=args.source_host,
+        source_host=args.source_host, source_table_layer=args.source_table_layer,
         source_kv_hbm_bytes=(source.k.nbytes + source.v.nbytes if host_source is None else host_source.working_bytes),
         source_shared_scratch_bytes=(0 if host_source is None else sum(t.nbytes for t in host_source.cache.scratch)),
         scope="Source compute uses captured native selection, target projects and reranks real candidates.",
