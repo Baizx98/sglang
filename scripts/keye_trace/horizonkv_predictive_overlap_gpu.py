@@ -46,8 +46,11 @@ SORT_PREDICT_MODES = ("async-packed-predict-sort", "async-packed-fixed-sort",
                       "async-both-packed-fixed-sort-after-qk-copy-after-source",
                       *(f"async-both-packed-fixed-sort-{split}-sm{sms}"
                         for split in ("after-gather", "defer-score") for sms in (16, 24, 32)))
-DEFER_SCORE_MODES = tuple(f"async-both-packed-fixed-{ranking}defer-score-sm{sms}"
-                          for ranking in ("", "sort-") for sms in (16, 24, 32))
+MID_COPY_MODES = {f"{execution}-both-packed-fixed-score{part * 25}-sm{sms}": (part, sms)
+                  for execution in ("async", "ready") for part in (1, 2, 3) for sms in (16, 24)}
+MID_SCORE_MODES = tuple(mode for mode in MID_COPY_MODES if mode.startswith("async-"))
+DEFER_SCORE_MODES = (*MID_SCORE_MODES, *(f"async-both-packed-fixed-{ranking}defer-score-sm{sms}"
+                                        for ranking in ("", "sort-") for sms in (16, 24, 32)))
 SM_PARTITION_MODES = {f"{execution}-packed-fixed-sm{sms}": sms
                       for execution in ("async", "ready") for sms in (8, 16, 24, 32, 40)}
 SM_PARTITION_MODES["async-packed-fixed-sort-sm16"] = 16
@@ -62,8 +65,10 @@ SM_LATE_TRIGGERS = {f"async-both-packed-fixed-{suffix}-sm{sms}": trigger
                     for sms in (16, 24, 32)}
 PACKED_INDEX_MODES = {f"async-both-packed-fixed-index-after-qk-sm{sms}": sms for sms in (16, 24, 32)}
 SM_LATE_TRIGGERS.update(dict.fromkeys(PACKED_INDEX_MODES, "qk_norm_rope"))
+SM_LATE_TRIGGERS.update(dict.fromkeys(MID_SCORE_MODES, "qk_norm_rope"))
 SM_LATE_MODES = {mode: int(mode.rsplit("-sm", 1)[1]) for mode in SM_LATE_TRIGGERS}
 SM_PARTITION_MODES.update(SM_LATE_MODES)
+SM_PARTITION_MODES.update({mode: sms for mode, (_, sms) in MID_COPY_MODES.items()})
 SOURCE_GATHER_MODES = {f"{execution}-packed-fixed-source{ctas}": ctas
                        for execution in ("async", "ready") for ctas in (42, 84, 168)}
 RADIX_PREDICT_MODES = ("async-packed-fixed-radix", "async-packed-fixed-radix-after-qk",
@@ -232,6 +237,25 @@ class ResidentSeed:
             resident[:len(self.rows)].copy_(initial)
 
 
+class SourceGatherCache(SharedLiveCache):
+    copy_split = None
+    on_first_copy = None
+
+    def _copy_compacted_host(self, size):
+        if self.copy_split is None:
+            super()._copy_compacted_host(size)
+            return
+
+        plan = self.direct[0], self.bypass[0]
+        ctas = self.demand_cta_limit
+        self.packed_host.copy(self.resident, plan, size, ctas=ctas, scratch=self.scratch,
+                              counts=self.counters, portion=(0, self.copy_split, 4))
+        if self.on_first_copy is not None:
+            self.on_first_copy()
+        self.packed_host.copy(self.resident, plan, size, ctas=ctas, scratch=self.scratch,
+                              counts=self.counters, portion=(self.copy_split, 4, 4))
+
+
 class HostSource:
     """Resolve the source layer's captured current Top-k through live host KV."""
 
@@ -243,9 +267,9 @@ class HostSource:
         if scratch is None:
             scratch = tuple(torch.empty((scratch_rows, *x.shape[1:]), device="cuda", dtype=x.dtype)
                             for x in host)
-        self.cache = SharedLiveCache(host, capacity, data.batch, WIDTH, scratch, ranked=False,
-                                     selector="bucket", packed_rank=True, compact_host=True,
-                                     packed_host=packed)
+        self.cache = SourceGatherCache(host, capacity, data.batch, WIDTH, scratch, ranked=False,
+                                       selector="bucket", packed_rank=True, compact_host=True,
+                                       packed_host=packed)
         self.seed = ResidentSeed(self.cache, data, host)
         self.store_current = None if packed is None else self.cache.write_decode_rows
 
@@ -466,13 +490,18 @@ class Pair:
 
     def run(self):
         if self.host_source is not None:
-            self.host_source.cache.demand_cta_limit = SOURCE_GATHER_MODES.get(self.mode, 336)
+            source_cache = self.host_source.cache
+            source_cache.demand_cta_limit = SOURCE_GATHER_MODES.get(self.mode, 336)
+            source_cache.copy_split = MID_COPY_MODES[self.mode][0] if self.mode in MID_COPY_MODES else None
+            source_cache.on_first_copy = self.issue if self.mode in MID_SCORE_MODES else None
         trigger = LATE_PREDICTION_MODES.get(self.mode, "input_norm")
         split = self.mode == "async-packed-fixed-sort-split"
         on_input = self.score_while_gathering if split else self.issue
         on_gathered = self.issue if split else None
         if self.mode in DEFER_SCORE_MODES:
             on_input, on_gathered = self.project_while_gathering, self.issue
+        if self.mode in MID_SCORE_MODES:
+            on_gathered = None
         if self.mode in DEFER_COPY_MODES:
             on_gathered = self.issue_after_source_gather
         h, residual = self.source.forward(on_input=on_input,

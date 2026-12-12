@@ -79,9 +79,12 @@ def read_scattered_record(Blob, Table, start, raw, K, V, slot,
 @triton.jit(do_not_specialize=["size"])
 def copy_fixed_records(Blob, RawMasks, Table, Src, Dst, K, V, size,
                        ROW: tl.constexpr, SIDE: tl.constexpr, EXCEPTIONS: tl.constexpr,
-                       ScratchK=None, ScratchV=None, Counts=None):
+                       ScratchK=None, ScratchV=None, Counts=None,
+                       FIRST: tl.constexpr = 0, LAST: tl.constexpr = 1, PARTS: tl.constexpr = 1):
     count = size if Counts is None else tl.load(Counts + 2)
-    for idx in range(tl.program_id(0), count, tl.num_programs(0)):
+    begin = count * FIRST // PARTS
+    end = count * LAST // PARTS
+    for idx in range(begin + tl.program_id(0), end, tl.num_programs(0)):
         src = tl.load(Src + idx)
         if src >= 0:
             slot = idx if Dst is None else tl.load(Dst + idx)
@@ -134,11 +137,12 @@ class PackedHostRows:
             ELEMENTS, SCATTER_START, SCATTER_ESCAPES,
         )
 
-    def copy(self, dest, plan, size, *, ctas, scratch=None, counts=None):
+    def copy(self, dest, plan, size, *, ctas, scratch=None, counts=None, portion=(0, 1, 1)):
         if size:
             copy_fixed_records[(min(size, ctas),)](
                 self.blob, self.masks, self.table, *plan, *dest, size, ELEMENTS,
                 SCATTER_START, SCATTER_ESCAPES, *(scratch or (None, None)), Counts=counts,
+                FIRST=portion[0], LAST=portion[1], PARTS=portion[2],
                 num_warps=4,
             )
 
