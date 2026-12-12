@@ -44,8 +44,10 @@ SORT_PREDICT_MODES = ("async-packed-predict-sort", "async-packed-fixed-sort",
                       "async-both-packed-fixed-sort-copy-after-source",
                       "async-both-packed-fixed-sort-after-qk-copy-after-source")
 SM_PARTITION_MODES = {f"{execution}-packed-fixed-sm{sms}": sms
-                      for execution in ("async", "ready") for sms in (8, 16, 24, 32)}
+                      for execution in ("async", "ready") for sms in (8, 16, 24, 32, 40)}
 SM_PARTITION_MODES["async-packed-fixed-sort-sm16"] = 16
+SM_PARTITION_MODES.update({f"{execution}-both-packed-fixed-sm{sms}": sms
+                           for execution in ("async", "ready") for sms in (16, 24, 32, 40)})
 SOURCE_GATHER_MODES = {f"{execution}-packed-fixed-source{ctas}": ctas
                        for execution in ("async", "ready") for ctas in (42, 84, 168)}
 RADIX_PREDICT_MODES = ("async-packed-fixed-radix", "async-packed-fixed-radix-after-qk",
@@ -54,11 +56,13 @@ DEFER_COPY_MODES = ("async-both-packed-fixed-copy-after-source",
                     "async-both-packed-fixed-sort-copy-after-source",
                     "async-both-packed-fixed-sort-after-qk-copy-after-source")
 BOTH_PACKED_MODES = ("async-both-packed-fixed", "ready-both-packed-fixed", "serial-both-packed-fixed",
-                     *DEFER_COPY_MODES, "async-both-packed-fixed-after-qk")
+                     *DEFER_COPY_MODES, "async-both-packed-fixed-after-qk",
+                     *(mode for mode in SM_PARTITION_MODES if "-both-" in mode))
 FIXED_MODES = ("async-packed-fixed", "ready-packed-fixed", "serial-packed-fixed",
                *(mode for mode in SORT_PREDICT_MODES[1:]
                  if mode not in SM_PARTITION_MODES and mode not in BOTH_PACKED_MODES),
-               *SOURCE_GATHER_MODES, *RADIX_PREDICT_MODES, *BOTH_PACKED_MODES, *SM_PARTITION_MODES)
+               *SOURCE_GATHER_MODES, *RADIX_PREDICT_MODES, *BOTH_PACKED_MODES,
+               *(mode for mode in SM_PARTITION_MODES if mode not in BOTH_PACKED_MODES))
 FAST_PREDICT_MODES = {"async-packed-predict64": 64, "async-packed-predict128": 128,
                       "async-packed-predict256": 256, "async-packed-predict512": 512}
 PRIORITY_MODES = ("async-packed-compact-main-priority", "ready-packed-compact-main-priority",
@@ -402,7 +406,7 @@ class Pair:
         # Await the completed source read on the copy path without stalling
         # the predictor or forcing Attention to wait for target prefetch.
         self.copy_stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(self.prediction_stream), self.source.span("submit_prefetch"):
+        with torch.cuda.stream(self.prediction_stream):
             self.cache.issue(self.planned_prefetch)
 
     def candidates(self):
