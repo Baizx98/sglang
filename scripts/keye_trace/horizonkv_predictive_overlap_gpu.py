@@ -43,7 +43,10 @@ SORT_PREDICT_MODES = ("async-packed-predict-sort", "async-packed-fixed-sort",
                       "async-packed-fixed-sort-main-priority", "async-packed-fixed-sort-sm16",
                       "async-both-packed-fixed-sort-copy-after-source",
                       "async-both-packed-fixed-sort-after-qk-copy-after-source",
-                      *(f"async-both-packed-fixed-sort-after-gather-sm{sms}" for sms in (16, 24, 32)))
+                      *(f"async-both-packed-fixed-sort-{split}-sm{sms}"
+                        for split in ("after-gather", "defer-score") for sms in (16, 24, 32)))
+DEFER_SCORE_MODES = tuple(f"async-both-packed-fixed-{ranking}defer-score-sm{sms}"
+                          for ranking in ("", "sort-") for sms in (16, 24, 32))
 SM_PARTITION_MODES = {f"{execution}-packed-fixed-sm{sms}": sms
                       for execution in ("async", "ready") for sms in (8, 16, 24, 32, 40)}
 SM_PARTITION_MODES["async-packed-fixed-sort-sm16"] = 16
@@ -52,7 +55,9 @@ SM_PARTITION_MODES.update({f"{execution}-both-packed-fixed-sm{sms}": sms
 SM_LATE_TRIGGERS = {f"async-both-packed-fixed-{suffix}-sm{sms}": trigger
                     for suffix, trigger in (("after-qk", "qk_norm_rope"),
                                             ("after-gather", "after_gather"),
-                                            ("sort-after-gather", "after_gather"))
+                                            ("sort-after-gather", "after_gather"),
+                                            ("defer-score", "qk_norm_rope"),
+                                            ("sort-defer-score", "qk_norm_rope"))
                     for sms in (16, 24, 32)}
 SM_LATE_MODES = {mode: int(mode.rsplit("-sm", 1)[1]) for mode in SM_LATE_TRIGGERS}
 SM_PARTITION_MODES.update(SM_LATE_MODES)
@@ -320,7 +325,7 @@ class Pair:
         if self.host_source is not None:
             self.host_source.seed.reset()
 
-    def score_prediction(self, previous_hidden):
+    def project_prediction(self, previous_hidden):
         data = self.target.data
         indexer = self.target.layer.self_attn.sa_indexer
         radix_sort = self.mode in SORT_PREDICT_MODES
@@ -330,6 +335,11 @@ class Pair:
                 q, gates = indexer.project_lookahead_bf16(previous_hidden, data.positions)
             else:
                 q, _, gates = indexer._get_q_k_w_bf16(previous_hidden, data.positions, False)
+        return q, gates
+
+    def score_query(self, q, gates):
+        data = self.target.data
+        indexer = self.target.layer.self_attn.sa_indexer
         length = data.lengths - 1
         with self.source.span("predict_scores"):
             scores = keye_indexer_score_paged(
@@ -337,6 +347,9 @@ class Pair:
                 block_n=FAST_PREDICT_MODES.get(self.mode, 128),
             )
         return scores, length
+
+    def score_prediction(self, previous_hidden):
+        return self.score_query(*self.project_prediction(previous_hidden))
 
     def rank_prediction(self, scores, length):
         indexer = self.target.layer.self_attn.sa_indexer
@@ -371,6 +384,11 @@ class Pair:
                 self.score_start.record()
             self.split_scores = self.score_prediction(h)
 
+    def project_while_gathering(self, h):
+        self.prediction_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self.prediction_stream):
+            self.split_query = self.project_prediction(h)
+
     def issue(self, h=None):
         profile = self.source.record_stages
         main = torch.cuda.current_stream()
@@ -384,7 +402,10 @@ class Pair:
             self.cache.phase_events = None
         context = torch.cuda.stream(self.prediction_stream) if self.prediction_stream else nullcontext()
         with context:
-            if h is None:
+            if self.mode in DEFER_SCORE_MODES:
+                with self.source.span("predict_target"):
+                    self.indices = self.rank_prediction(*self.score_query(*self.split_query))
+            elif h is None:
                 self.indices = self.rank_prediction(*self.split_scores)
                 if profile:
                     end = torch.cuda.Event(enable_timing=True, external=True)
@@ -443,10 +464,13 @@ class Pair:
             self.host_source.cache.demand_cta_limit = SOURCE_GATHER_MODES.get(self.mode, 336)
         trigger = LATE_PREDICTION_MODES.get(self.mode, "input_norm")
         split = self.mode == "async-packed-fixed-sort-split"
+        on_input = self.score_while_gathering if split else self.issue
         on_gathered = self.issue if split else None
+        if self.mode in DEFER_SCORE_MODES:
+            on_input, on_gathered = self.project_while_gathering, self.issue
         if self.mode in DEFER_COPY_MODES:
             on_gathered = self.issue_after_source_gather
-        h, residual = self.source.forward(on_input=self.score_while_gathering if split else self.issue,
+        h, residual = self.source.forward(on_input=on_input,
                                           on_input_at=trigger, on_gathered=on_gathered,
                                           shared=self.host_source,
                                           store_current=None if self.host_source is None else self.host_source.store_current)
