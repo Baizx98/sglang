@@ -49,6 +49,35 @@ def freeze(root, samples, selected_groups, layers, input_gpus):
     return manifest
 
 
+def check_wave(result, item, fixtures, layers, ranks, steps):
+    row, = item["rows"]
+    rid = f"replay__wave{item['wave']:03d}__{row['case_id']}"
+    if len(result) != 1 or result[0]["rid"] != rid:
+        raise RuntimeError(f"Missing response for {rid}")
+    response = result[0]["response"]
+    meta = response.get("meta_info", {})
+    finish = meta.get("finish_reason") or {}
+    outputs = response.get("output_ids", [])
+    if finish.get("type") not in {"stop", "length"} or meta.get("prompt_tokens") != row["prompt_tokens"]:
+        raise RuntimeError(f"{rid} did not finish on the full prompt: {finish}")
+    captured = min(steps, len(outputs) - 1)
+    if captured < 1:
+        raise RuntimeError(f"{rid} produced no Decode frames")
+    for rank in range(ranks):
+        manifest = fixtures / f"manifest_rank{rank:02d}.jsonl"
+        records = (json.loads(line) for line in manifest.read_text().splitlines()) if manifest.is_file() else ()
+        frames = {(r["layer"], r["steps"][0]): fixtures / r["file"]
+                  for r in records if r["request_ids"] == [rid]}
+        for layer in layers:
+            history = fixtures / f"{rid}_layer{layer:02d}_rank{rank:02d}_history.pt"
+            if not history.is_file() or not history.stat().st_size:
+                raise RuntimeError(f"Missing history fixture {history}")
+            for step in range(captured):
+                frame = frames.get((layer, step))
+                if frame is None or not frame.is_file() or not frame.stat().st_size:
+                    raise RuntimeError(f"Missing frame for {rid}, rank {rank}, layer {layer}, step {step}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-dir", type=Path, required=True)
@@ -79,6 +108,13 @@ def main():
     longest = max(row["prompt_tokens"] for wave in manifest["waves"] for row in wave["rows"])
     if args.max_total_tokens < longest + args.steps + 8:
         parser.error("The token pool must fit the longest frozen prompt and generated tokens")
+    fixtures = root / "fixtures"
+    completed = set()
+    for item in manifest["waves"]:
+        path = root / f"input-wave{item['wave']:03d}.json"
+        if path.exists():
+            check_wave(json.loads(path.read_text()), item, fixtures, args.layers, len(gpus), args.steps)
+            completed.add(item["wave"])
     inventory(gpus, require_idle=True)
     command = [sys.executable, "-m", "sglang.launch_server", "--model-path", "/Tan/model/Keye-VL-2.0-30B-A3B",
                "--trust-remote-code", "--host", "127.0.0.1", "--port", str(args.port), "--tp-size", str(len(gpus)),
@@ -90,7 +126,7 @@ def main():
     if args.single_l40s:
         command.extend(("--cpu-offload-gb", str(args.cpu_offload_gb), "--skip-server-warmup"))
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=",".join(gpus), KEYE_SM80_DSA="1",
-               KEYE_SM80_EXACT_TOPK="1", KEYE_LAYER_REPLAY_DIR=str(root / "fixtures"),
+               KEYE_SM80_EXACT_TOPK="1", KEYE_LAYER_REPLAY_DIR=str(fixtures),
                KEYE_LAYER_REPLAY_LAYERS=",".join(map(str, args.layers)),
                KEYE_LAYER_REPLAY_STEPS=str(args.steps),
                OMP_NUM_THREADS="4", OPENBLAS_NUM_THREADS="4", PYTHONUNBUFFERED="1")
@@ -119,22 +155,27 @@ def main():
             time.sleep(3)
         else:
             raise TimeoutError("long input server startup")
+        with urllib.request.urlopen(url + "/server_info", timeout=15) as response:
+            limit = json.load(response)["max_req_input_len"]
+        if longest >= limit:
+            raise RuntimeError(f"Server input limit {limit} cannot fit frozen prompt of {longest} tokens")
         for ordinal, item in enumerate(manifest["waves"]):
             wave = item["wave"]
-            if (root / f"input-wave{wave:03d}.json").exists():
+            if wave in completed or wave < args.start_wave:
                 continue
-            if wave < args.start_wave:
-                continue
-            update(root, phase="collecting_long_inputs", completed_waves=ordinal,
+            update(root, phase="collecting_long_inputs", completed_waves=len(completed),
                    detail=f"{item['group']} C1 wave {ordinal+1}/{len(manifest['waves'])}; L={item['rows'][0]['prompt_tokens']}")
             result = run_wave(url, item["rows"], f"replay__wave{wave:03d}", args.steps + 8, 1800)
-            assert len(result) == 1 and result[0]["response"]["output_ids"]
+            check_wave(result, item, fixtures, args.layers, len(gpus), args.steps)
             save(root / f"input-wave{wave:03d}.json", result)
+            completed.add(wave)
             if not args.quiet_notify and (ordinal+1) % args.samples == 0:
                 notify(f"HorizonKV长输入：{item['group']}真实输入{ordinal+1}/{len(manifest['waves'])}完成；采集耗时不作性能结果。")
-        save(root / "long-input-complete.json", dict(waves=len(manifest["waves"])))
-        update(root, phase="long_inputs_completed", completed_waves=len(manifest["waves"]),
-               detail="长输入采集完成，释放两卡后单A6000层计时。")
+        complete = len(completed) == len(manifest["waves"])
+        if complete:
+            save(root / "long-input-complete.json", dict(waves=len(completed)))
+        update(root, phase="long_inputs_completed" if complete else "long_inputs_partial",
+               completed_waves=len(completed), detail="长输入采集结束，已核验生成和逐层回放文件。")
     finally:
         if server is not None and server.poll() is None:
             os.killpg(server.pid, signal.SIGTERM)
