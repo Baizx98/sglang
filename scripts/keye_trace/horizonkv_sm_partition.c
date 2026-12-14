@@ -27,12 +27,18 @@ int hk_open_partition(int ordinal, unsigned int requested, CUgreenCtx *contexts,
     return CUDA_SUCCESS;
 }
 
+int hk_open_prediction_copy(CUgreenCtx *contexts, CUstream *stream) {
+    return cuGreenCtxStreamCreate(stream, contexts[1], CU_STREAM_NON_BLOCKING, 0);
+}
+
+int hk_close_stream(CUstream stream) {
+    TRY(cuStreamSynchronize(stream));
+    return cuStreamDestroy(stream);
+}
+
 int hk_close_partition(CUgreenCtx *contexts, CUstream *streams) {
     for (int i = 0; i < 3; ++i) {
-        if (streams[i]) {
-            TRY(cuStreamSynchronize(streams[i]));
-            TRY(cuStreamDestroy(streams[i]));
-        }
+        if (streams[i]) TRY(hk_close_stream(streams[i]));
     }
     for (int i = 0; i < 2; ++i) {
         if (contexts[i]) TRY(cuGreenCtxDestroy(contexts[i]));

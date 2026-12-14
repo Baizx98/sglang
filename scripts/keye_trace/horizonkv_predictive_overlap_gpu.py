@@ -48,6 +48,8 @@ SORT_PREDICT_MODES = ("async-packed-predict-sort", "async-packed-fixed-sort",
                         for split in ("after-gather", "defer-score") for sms in (16, 24, 32)))
 MID_COPY_MODES = {f"{execution}-both-packed-fixed-score{part * 25}-sm{sms}": (part, sms)
                   for execution in ("async", "ready") for part in (1, 2, 3) for sms in (16, 24)}
+MID_COPY_MODES.update({f"{execution}-both-packed-fixed-score50-prediction-copy-sm24": (2, 24)
+                       for execution in ("async", "ready")})
 MID_SCORE_MODES = tuple(mode for mode in MID_COPY_MODES if mode.startswith("async-"))
 DEFER_SCORE_MODES = (*MID_SCORE_MODES, *(f"async-both-packed-fixed-{ranking}defer-score-sm{sms}"
                                         for ranking in ("", "sort-") for sms in (16, 24, 32)))
@@ -66,9 +68,18 @@ SM_LATE_TRIGGERS = {f"async-both-packed-fixed-{suffix}-sm{sms}": trigger
 PACKED_INDEX_MODES = {f"async-both-packed-fixed-index-after-qk-sm{sms}": sms for sms in (16, 24, 32)}
 SM_LATE_TRIGGERS.update(dict.fromkeys(PACKED_INDEX_MODES, "qk_norm_rope"))
 SM_LATE_TRIGGERS.update(dict.fromkeys(MID_SCORE_MODES, "qk_norm_rope"))
+PREDICTION_COPY_MODES = {
+    f"{execution}-both-packed-fixed-after-qk-prediction-copy-sm{sms}": sms
+    for execution in ("async", "ready") for sms in (16, 24)
+}
+PREDICTION_COPY_MODES.update({mode: sms for mode, (_, sms) in MID_COPY_MODES.items()
+                              if "-prediction-copy-" in mode})
+SM_LATE_TRIGGERS.update({mode: "qk_norm_rope" for mode in PREDICTION_COPY_MODES
+                         if mode.startswith("async-")})
 SM_LATE_MODES = {mode: int(mode.rsplit("-sm", 1)[1]) for mode in SM_LATE_TRIGGERS}
 SM_PARTITION_MODES.update(SM_LATE_MODES)
 SM_PARTITION_MODES.update({mode: sms for mode, (_, sms) in MID_COPY_MODES.items()})
+SM_PARTITION_MODES.update(PREDICTION_COPY_MODES)
 SOURCE_GATHER_MODES = {f"{execution}-packed-fixed-source{ctas}": ctas
                        for execution in ("async", "ready") for ctas in (42, 84, 168)}
 RADIX_PREDICT_MODES = ("async-packed-fixed-radix", "async-packed-fixed-radix-after-qk",
@@ -311,7 +322,7 @@ class Pair:
             self.copy_stream = torch.cuda.Stream()
         else:
             self.prediction_stream = partition.prediction
-            self.copy_stream = partition.copy
+            self.copy_stream = partition.prediction_copy if mode in PREDICTION_COPY_MODES else partition.copy
         self.published = torch.cuda.Event()
         cache = dict(ranked=False, selector="bucket", prefetch_stream=self.copy_stream, packed_rank=True,
                      compact_host=mode in COMPACT_MODES)
@@ -779,7 +790,10 @@ def main():
             rebated_source = HostSource(source_data, scratch=scratch,
                                         capacity=CAPACITY + triton.cdiv(source_records.metadata_bytes, 2048))
     directory_credit = max((h.bytes for h in histories.values()), default=0)
-    partitions = {requested: SMPartition(args.partition_library, requested) for requested in sm_requests}
+    prediction_copy_sms = {PREDICTION_COPY_MODES[mode] for mode in args.modes if mode in PREDICTION_COPY_MODES}
+    partitions = {requested: SMPartition(args.partition_library, requested,
+                                         include_prediction_copy=requested in prediction_copy_sms)
+                  for requested in sm_requests}
     packed_index = PackedIndexHistory(target_data.index) if set(args.modes) & PACKED_INDEX_MODES.keys() else None
     engines = {
         mode: Pair(source, target, args.width, mode,
@@ -897,6 +911,7 @@ def main():
         source_host=args.source_host, source_table_layer=args.source_table_layer,
         sm_partitions={requested: dict(main=p.counts[0], prediction=p.counts[1])
                        for requested, p in partitions.items()},
+        prediction_copy_sms=sorted(prediction_copy_sms),
         target_raw_index_hbm_bytes=target_data.index.nbytes,
         source_kv_hbm_bytes=(source.k.nbytes + source.v.nbytes if host_source is None else host_source.working_bytes),
         source_shared_scratch_bytes=(0 if host_source is None else sum(t.nbytes for t in host_source.cache.scratch)),
